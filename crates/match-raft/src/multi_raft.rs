@@ -217,6 +217,13 @@ impl MultiRaftNode {
         Ok(spawn_grpc_server(bind_addr, "order entry", service).await?)
     }
 
+    pub async fn serve_readiness(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<(SocketAddr, JoinHandle<()>)> {
+        crate::readiness::serve(bind_addr, self.directory.clone(), self.router.clone()).await
+    }
+
     fn order_entry(&self, forwards: bool) -> OrderEntryServer<OrderEntryService> {
         OrderEntryServer::new(OrderEntryService {
             directory: self.directory.clone(),

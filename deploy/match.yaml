@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: match
+  name: match-config
 data:
   match.toml: |
     data_dir = "/data"
@@ -10,6 +10,7 @@ data:
     market_data_addr = "0.0.0.0:7002"
     admin_addr = "0.0.0.0:7003"
     upgrade_addr = "127.0.0.1:7004"
+    ready_addr = "0.0.0.0:7005"
     nodes = [
       { id = 1, addr = "match-1.match:7000" },
       { id = 2, addr = "match-2.match:7000" },
@@ -42,6 +43,15 @@ spec:
     app: match
   ports:
     - { name: raft, port: 7000 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: match-client
+spec:
+  selector:
+    app: match
+  ports:
     - { name: orders, port: 7001 }
     - { name: market-data, port: 7002 }
     - { name: admin, port: 7003 }
@@ -103,10 +113,14 @@ spec:
             - { name: orders, containerPort: 7001 }
             - { name: market-data, containerPort: 7002 }
             - { name: admin, containerPort: 7003 }
+            - { name: ready, containerPort: 7005 }
           readinessProbe:
-            tcpSocket:
-              port: orders
+            httpGet:
+              path: /ready
+              port: ready
+            timeoutSeconds: 2
             periodSeconds: 2
+            failureThreshold: 1
           resources:
             requests:
               cpu: "2"
@@ -119,7 +133,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: match
+            name: match-config
   volumeClaimTemplates:
     - metadata:
         name: data

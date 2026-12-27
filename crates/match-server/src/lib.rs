@@ -27,6 +27,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub raft_addr: SocketAddr,
     pub order_addr: SocketAddr,
+    pub ready_addr: Option<SocketAddr>,
     pub admin_addr: Option<SocketAddr>,
     pub upgrade_addr: Option<SocketAddr>,
     pub market_data_addr: SocketAddr,
@@ -159,6 +160,10 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
         tracing::info!(node_id, %upgrade, "serving upgrade admin");
     }
     let (market_data, _) = node.serve_market_data(config.market_data_addr).await?;
+    if let Some(addr) = config.ready_addr {
+        let (ready, _) = node.serve_readiness(addr).await?;
+        tracing::info!(node_id, %ready, "serving readiness");
+    }
     tracing::info!(node_id, %raft, %orders, %market_data, "serving");
     let formed = async {
         let voting = hosted.iter().filter(|g| g.voters.contains(&node_id));

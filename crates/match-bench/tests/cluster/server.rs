@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicU16;
 use std::time::Instant;
 
 use rdkafka::mocking::MockCluster;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tonic::transport::Endpoint;
 
@@ -19,7 +21,7 @@ static PORT: AtomicU16 = AtomicU16::new(0);
 
 struct Servers {
     dir: TempDir,
-    ports: Vec<[u16; 5]>,
+    ports: Vec<[u16; 6]>,
     broker: Broker,
     s3: u16,
     running: BTreeMap<usize, Child>,
@@ -33,7 +35,7 @@ impl Servers {
         let first = 20_000 + (std::process::id() % 10_000) as u16;
         let mut free = std::iter::repeat_with(|| first + PORT.fetch_add(1, SeqCst))
             .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-        let ports = [[0; 5]; 5].map(|ports| ports.map(|_| free.next().unwrap()));
+        let ports = [[0; 6]; 5].map(|ports| ports.map(|_| free.next().unwrap()));
         let mut servers = Self {
             dir: tempdir().unwrap(),
             ports: ports.into(),
@@ -49,7 +51,7 @@ impl Servers {
     }
 
     fn config(&self, id: usize) -> String {
-        let [raft, orders, market_data, admin, upgrade] = self.ports[id - 1];
+        let [raft, orders, market_data, admin, upgrade, ready] = self.ports[id - 1];
         let nodes = (1..).zip(&self.ports);
         let nodes =
             nodes.map(|(id, [raft, ..])| format!("{{ id = {id}, addr = \"localhost:{raft}\" }}"));
@@ -58,6 +60,7 @@ impl Servers {
 data_dir = "{}"
 raft_addr = "127.0.0.1:{raft}"
 order_addr = "127.0.0.1:{orders}"
+ready_addr = "127.0.0.1:{ready}"
 admin_addr = "127.0.0.1:{admin}"
 upgrade_addr = "127.0.0.1:{upgrade}"
 market_data_addr = "127.0.0.1:{market_data}"
@@ -330,4 +333,132 @@ async fn a_server_with_a_failed_disk_exits_while_the_others_keep_trading() {
     }
     let [events] = servers.delisted(&admin, [1]).await;
     ran_once(events, &done);
+}
+
+async fn readiness(port: u16) -> u16 {
+    let probe = async {
+        let Ok(mut socket) = TcpStream::connect(("127.0.0.1", port)).await else {
+            return 0;
+        };
+        let request = b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        socket.write_all(request).await.unwrap();
+        let mut line = String::new();
+        BufReader::new(socket).read_line(&mut line).await.unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    timeout(Duration::from_secs(3), probe).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_rejects_an_isolated_voter_with_an_open_order_port() {
+    let (mut servers, _service) = Servers::launch().await;
+    let admin = servers.admin(2);
+    wait_until!(list(&admin, 1, Default::default()).await.is_ok());
+    let mut desk = Desk::open(&servers.dial(2).await).await;
+    wait_until!(desk.ask(1, cancel(1, 1)).await.is_ok());
+    for [.., port] in &servers.ports {
+        wait_until!(readiness(*port).await == 200);
+    }
+    servers.running.remove(&2).unwrap().kill().await.unwrap();
+    let ports = servers.ports.clone();
+    for peer in &mut servers.ports {
+        peer[0] = 1;
+    }
+    servers.ports[1][0] = 0;
+    servers.start(2);
+    servers.ports = ports;
+    let client = servers.dial(2).await;
+    let port = servers.ports[1][5];
+    wait_until!(readiness(port).await == 503);
+    let mut desk = Desk::open(&client).await;
+    assert_eq!(desk.ask(1, order(1, Ask)).await, Err(Failure::NoLeader));
+    wait_until!(readiness(servers.ports[0][5]).await == 200);
+    let mut healthy = Desk::open(&servers.dial(1).await).await;
+    assert!(healthy.ask(1, order(2, Ask)).await.is_ok());
+    servers.running.remove(&2).unwrap().kill().await.unwrap();
+    servers.start(2);
+    let mut recovered = Desk::open(&servers.dial(2).await).await;
+    wait_until!(readiness(port).await == 200);
+    let retry = recovered.ask(1, order(2, Ask)).await;
+    assert!(matches!(retry, Ok((Some(DuplicateOrderId), ..))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_requires_every_local_group() {
+    let net = Net::new();
+    let mut voter = node(1);
+    for id in 1..=2 {
+        let mut opts = net.opts(Voter);
+        (opts.group_id, opts.contract_range) = (id, id..=id);
+        voter
+            .add_contract_group(opts, Some(Mq::new()))
+            .await
+            .unwrap();
+    }
+    let (addr, _) = voter
+        .serve_readiness("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    voter
+        .bootstrap_group(1, [1].into(), [].into())
+        .await
+        .unwrap();
+    assert_eq!(readiness(addr.port()).await, 503);
+    voter
+        .bootstrap_group(2, [1].into(), [].into())
+        .await
+        .unwrap();
+    wait_until!(readiness(addr.port()).await == 200);
+    voter.shutdown().await;
+    assert_eq!(readiness(addr.port()).await, 503);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_waits_for_a_learner_to_flush_the_leaders_commit() {
+    let net = Net::new();
+    let [voter, learner] = net.start(PAIR, manual, |_| Mq::new()).await;
+    let (addr, _) = learner
+        .serve_readiness("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    wait_until!(readiness(addr.port()).await == 200);
+    let stuck = net.file(2, "wal/stuck");
+    std::fs::write(&stuck, []).unwrap();
+    let index = group(&voter).send(order(1, Ask)).await;
+    let status = readiness(addr.port()).await;
+    let progress = group(&learner).raft.watch_log_progress();
+    let flushed = || {
+        progress
+            .get()
+            .and_then(|p| p.last_log_id)
+            .map(|id| id.index)
+    };
+    let before = flushed();
+    std::fs::remove_file(stuck).unwrap();
+    assert!(before < Some(index));
+    assert_eq!(status, 503);
+    wait_until!(readiness(addr.port()).await == 200);
+    assert!(group(&learner).applied() >= index);
+    assert!(flushed() >= Some(index));
+    stop([learner, voter]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_rejects_a_leader_without_quorum() {
+    let net = Net::new();
+    let mq = Mq::new();
+    let voters = net.start(VOTERS, manual, |_| mq.clone()).await;
+    let [from, _, _] = ring(&groups(&voters)).await;
+    let leader = &voters[from];
+    let (addr, _) = leader
+        .serve_readiness("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    wait_until!(readiness(addr.port()).await == 200);
+    net.isolate(leader.node_id);
+    wait_until!(readiness(addr.port()).await == 503);
+    net.heal(leader.node_id);
+    wait_until!(readiness(addr.port()).await == 200);
+    stop(voters).await;
 }

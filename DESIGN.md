@@ -90,6 +90,12 @@ Preflight rejects the batch if any group is unready, members disagree on the hig
 
 Matching uses the committed rule version. Snapshots store the version and activation index. Keep old rules for WAL replay from older snapshots. Use `Option` or explicit defaults for new snapshot fields. Switching from the build-based demo requires an empty data directory and a fresh S3 prefix.
 
+### Readiness during a rollout
+
+When `ready_addr` is configured, `GET /ready` checks all hosted groups concurrently within one second. Each group asks the current leader for a quorum-confirmed read index. The local WAL flush and state machine must both cover that position. Later writes do not move the target for this probe. The vote, leader and committed membership role must still agree. Followers and learners must have received replication from the leader within the last second. An empty node, a stopped group, a timeout or any failed check returns 503. A ready node returns 200.
+
+If an older leader rejects the new `ReadIndex` request, the probe uses the existing read-only upgrade inspection to confirm quorum. It waits for fresh contact from that leader and uses the reported cluster commit position. This path allows different supported rule versions and never activates an upgrade.
+
 ### Snapshots
 
 A snapshot holds all order books, trading schedules and unconfirmed events through one log entry. A million orders hold the lock for 0.1 s, so only the Snapshot Learner builds snapshots, after 128 MiB of new WAL or every 5 minutes.

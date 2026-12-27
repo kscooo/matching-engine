@@ -21,6 +21,7 @@ raft_addr = "0.0.0.0:7000"
 order_addr = "0.0.0.0:7001"
 market_data_addr = "0.0.0.0:7002"
 admin_addr = "0.0.0.0:7003"
+ready_addr = "0.0.0.0:7005"
 nodes = [
   { id = 1, addr = "match-1:7000" },
   { id = 2, addr = "match-2:7000" },
@@ -53,6 +54,8 @@ snapshot_learners = [4]
 docker build -t match-server .
 kubectl apply -f deploy/match.yaml
 ```
+
+客户端改连 `match-client`，原来的 `match` 只用于 Raft 节点发现。新清单使用 `match-config`，让旧 Pod 继续使用原配置。可选的 `ready_addr` 只供集群内部探测。所有本地组都通过 [就绪检查](./DESIGN.zh-CN.md#滚动更新时的就绪检查)，且 Pod 连续就绪 10 秒后，才继续更新下一个节点。
 
 节点 1～3 投票，节点 4 打快照，各在一台机器上。更新时从编号最大的开始，一次换一个。磁盘要能跟着 Pod 换机器，用本地盘时，机器坏了这个节点就回不来。升级端口只在 Pod 内监听，用 `kubectl port-forward match-1 7004` 访问。
 

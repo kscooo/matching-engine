@@ -6,6 +6,7 @@ pub mod metrics;
 mod multi_raft;
 pub mod network;
 mod order_entry;
+mod readiness;
 mod relay;
 mod state_machine;
 mod upgrade;

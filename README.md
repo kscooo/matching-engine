@@ -21,6 +21,7 @@ raft_addr = "0.0.0.0:7000"
 order_addr = "0.0.0.0:7001"
 market_data_addr = "0.0.0.0:7002"
 admin_addr = "0.0.0.0:7003"
+ready_addr = "0.0.0.0:7005"
 nodes = [
   { id = 1, addr = "match-1:7000" },
   { id = 2, addr = "match-2:7000" },
@@ -53,6 +54,8 @@ To deploy on Kubernetes, first adapt the image, Kafka, S3 and disk in [deploy/ma
 docker build -t match-server .
 kubectl apply -f deploy/match.yaml
 ```
+
+Use `match-client` for client traffic. The headless `match` service is reserved for Raft discovery. The manifest uses `match-config` so existing pods retain their original configuration. Keep the optional `ready_addr` internal. A rollout advances after all local groups pass the [readiness check](./DESIGN.md#readiness-during-a-rollout) and the pod stays ready for 10 seconds.
 
 Nodes 1 to 3 vote and node 4 takes the snapshots, each on its own machine. An update replaces one node at a time, starting from the highest number. The disk must be able to follow its pod to another machine. With local disks, a node does not come back once its machine is lost. The upgrade port listens inside the pod only, so reach it with `kubectl port-forward match-1 7004`.
 

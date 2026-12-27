@@ -78,6 +78,7 @@ pub enum Rpc {
         expected: VersionReport,
         target_version: u32,
     },
+    ReadIndex,
 }
 
 fn internal(error: impl ToString) -> Status {
@@ -131,13 +132,21 @@ impl GrpcRouter {
         rpc: Rpc,
         ttl: Duration,
     ) -> Result<T, Unreachable<TypeConfig>> {
-        let send = async {
-            let payload = encode(&rpc)?;
-            let mut client = RaftTransportClient::new(self.channel(target, lane)?);
-            let reply = client.call(RaftRequest { group_id, payload }).await?;
-            decode(&reply.into_inner().payload)
-        };
+        let send = self.request(target, lane, group_id, rpc);
         flatten(timeout(ttl, send).await)
+    }
+
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &self,
+        target: NodeId,
+        lane: Lane,
+        group_id: GroupId,
+        rpc: Rpc,
+    ) -> Result<T, Status> {
+        let payload = encode(&rpc)?;
+        let mut client = RaftTransportClient::new(self.channel(target, lane)?);
+        let reply = client.call(RaftRequest { group_id, payload }).await?;
+        decode(&reply.into_inner().payload)
     }
 
     pub async fn install_snapshot(
@@ -190,6 +199,7 @@ impl RaftTransport for RaftService {
         let group = self.group(group_id)?;
         let raft = &group.raft;
         let payload = match decode(&payload)? {
+            Rpc::ReadIndex => encode(&crate::readiness::read_index(raft).await?),
             Rpc::Versions => {
                 if raft.metrics().borrow_watched().running_state.is_err() {
                     return Err(Status::unavailable("group stopped"));
