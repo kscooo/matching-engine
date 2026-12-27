@@ -33,7 +33,7 @@ use crate::relay::{DownstreamBatch, Outbox};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 use crate::storage::snapshot::{self, Header, State, index_of};
-use crate::version::{Activation, SUPPORTED, VersionReport, supports};
+use crate::version::{Activation, VersionReport};
 use crate::{invalid, unix_ns};
 
 const RETRY: Duration = Duration::from_millis(100);
@@ -193,7 +193,7 @@ impl MatchStateMachine {
         let inner = self.inner.lock();
         VersionReport {
             node_id: self.observer.node_id,
-            supported: SUPPORTED,
+            build_id: self.observer.build_id,
             active: inner.activation,
             membership: *inner.membership.log_id(),
             cluster: cluster_id(inner.membership.membership()),
@@ -328,22 +328,23 @@ impl MatchStateMachine {
                 }
                 inner.membership = StoredMembership::new(Some(log_id), membership);
             }
-            EntryPayload::Normal(RaftPayload::ActivateVersion {
+            EntryPayload::Normal(RaftPayload::ActivateUpgrade {
                 expected_index,
                 membership,
-                target,
+                build_id,
             }) => {
+                let current = inner.activation;
                 if inner.membership.log_id() == &Some(membership)
-                    && inner.activation.allows(target, expected_index)
+                    && current.index == expected_index
+                    && current.build_id != build_id
+                    && let Some(version) = current.version.checked_add(1)
                 {
-                    if !supports(SUPPORTED, target) {
-                        return Err(invalid("unsupported committed activation"));
-                    }
-                    self.log_version.store(target.log, Relaxed);
                     inner.activation = Activation {
-                        versions: target,
+                        version,
                         index,
+                        build_id,
                     };
+                    self.log_version.store(version, Relaxed);
                 }
             }
             EntryPayload::Normal(RaftPayload::AdvanceWatermark {
@@ -677,8 +678,7 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
             self.current.send_replace(Some(Snapshot { meta, snapshot }));
         }
         let mut inner = self.inner.lock();
-        self.log_version
-            .store(header.activation.versions.log, Relaxed);
+        self.log_version.store(header.activation.version, Relaxed);
         inner.activation = header.activation;
         inner.last_applied = meta.last_log_id;
         inner.membership = header.meta.last_membership;

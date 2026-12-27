@@ -8,7 +8,6 @@ use tokio::sync::{Notify, oneshot};
 use super::*;
 
 const MAGIC_BYTES: usize = b"MATCH-SNAPSHOT\n".len();
-const TICK_SIZE: usize = 12;
 
 fn commands<const N: usize>() -> [MatchCommand; N] {
     std::array::from_fn(|i| order(i as u64 + 1, [Ask, Bid, Ask, Bid, Bid][i]))
@@ -39,10 +38,10 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     wait_until!(g.purged() >= Some(first));
     assert_eq!(g.snapshot_index(), Some(trade));
     assert_eq!(g.stored().await, producer.stored().await);
-    let mut admin = upgrade::dial(&voter).await;
-    let active = upgrade::activate(&mut admin, match_raft::SUPPORTED)
+    let active = upgrade::activate(&upgrade::dial(&voter).await)
         .await
         .unwrap();
+    assert!(active.activation_index > trade);
     learner.shutdown().await;
     let mut last = trade;
     for &cmd in &cmds[2..] {
@@ -69,7 +68,8 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     assert_eq!(std::fs::read(file).unwrap(), original);
     let restored = g.state_machine.activation();
     assert_eq!(restored.index, active.activation_index);
-    assert_eq!(restored.versions, match_raft::SUPPORTED);
+    assert_eq!(restored.version, 2);
+    assert_eq!(restored.build_id.as_slice(), active.build_id);
     g.confirm(last).await;
     assert_eq!(sink.attempts.lock()[0], trade);
     assert_eq!(mq.untimed(), expected(&cmds));
@@ -370,6 +370,58 @@ async fn snapshot_from_an_older_membership_is_downloaded_only_once() {
     stop(nodes).await;
 }
 
+fn edit_field(data: &mut Vec<u8>, name: &str, edit: impl FnOnce(&mut [u8])) {
+    let at = data
+        .windows(4)
+        .position(|w| w == [0x28, 0xb5, 0x2f, 0xfd])
+        .unwrap();
+    let mut body = zstd::decode_all(&data[at..]).unwrap();
+    let key = body
+        .windows(name.len() + 1)
+        .rposition(|w| w[0] == 0xa0 + name.len() as u8 && &w[1..] == name.as_bytes())
+        .unwrap();
+    edit(&mut body[key + 1..]);
+    data.truncate(at);
+    data.extend(zstd::encode_all(&body[..], 1).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgraded_snapshot_restores_defaulted_fields_without_reactivating() {
+    let (net, mq) = (Net::with(&s3::mock().await.0), Mq::new());
+    let [voter, learner] = net.start(PAIR, manual, |_| mq.clone()).await;
+    let g = group(&voter);
+    let active = upgrade::activate(&upgrade::dial(&voter).await)
+        .await
+        .unwrap();
+    let end = g.check(order(1, Ask), None, 0).await;
+    group(&learner).publish_to(g, end).await;
+    assert!(g.purged().unwrap() >= active.activation_index);
+    let hash = g.hash();
+    stop([learner, voter]).await;
+    let path = net.file(1, "snapshot.bin");
+    let mut data = std::fs::read(&path).unwrap();
+    data.truncate(data.len() - 32);
+    edit_field(&mut data, "max_open_orders_by_user", |v| v[0] = b'x');
+    data.extend(Sha256::digest(&data));
+    std::fs::write(path, data).unwrap();
+    let mut opts = net.opts(Voter);
+    opts.s3_snapshots = None;
+    let voter = open(1, opts, mq.clone()).await;
+    let g = group(&voter);
+    g.leads().await;
+    assert_eq!(g.hash(), hash);
+    assert_eq!(g.state_machine.activation().index, active.activation_index);
+    assert_eq!(
+        upgrade::activate(&upgrade::dial(&voter).await)
+            .await
+            .unwrap(),
+        active
+    );
+    let end = g.check(order(2, Bid), None, 1).await;
+    g.confirm(end).await;
+    finish([voter], &mq).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches() {
     let (endpoint, service) = s3::mock().await;
@@ -398,24 +450,15 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
     assert!(error.contains("snapshot checksum mismatch"), "{error}");
     std::fs::remove_file(&local).unwrap();
 
-    let flip = |b: &mut Vec<u8>, value: u64, find: fn(usize) -> usize| {
-        let magic = [0x28, 0xb5, 0x2f, 0xfd];
-        let at = b.windows(4).position(|w| w == magic).unwrap();
-        let mut body = zstd::decode_all(&b[at..]).unwrap();
-        let field = find(body.len());
-        assert_eq!(body[field..field + 8], value.to_le_bytes());
-        body[field] ^= 1;
-        b.truncate(at);
-        b.extend(zstd::encode_all(&body[..], 1).unwrap());
-    };
-    let group_offset = MAGIC_BYTES + 3 * 4 + 8;
+    let size = bincode::serialized_size(&match_raft::Activation::default()).unwrap();
+    let group_offset = MAGIC_BYTES + size as usize;
     let watermark = group_offset + 4;
     type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
-    let cases: [(&str, Damage<'_>); 13] = [
+    let cases: [(&str, Damage<'_>); 14] = [
         ("unsupported snapshot format", &|b| b[0] ^= 1),
-        ("unsupported snapshot format", &|b| b[MAGIC_BYTES] = 255),
+        ("invalid snapshot activation", &|b| b[MAGIC_BYTES] = 0),
         ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 12] = 1),
-        ("unsupported snapshot format", &|b| b[MAGIC_BYTES + 4] = 255),
+        ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 4] = 1),
         ("unsupported snapshot format", &|b| b.truncate(8)),
         ("wrong snapshot group", &|b| b[group_offset] ^= 1),
         ("invalid recovery snapshot", &|b| b[watermark + 7] ^= 1),
@@ -423,9 +466,17 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
             b[watermark..watermark + 8].copy_from_slice(&end.to_le_bytes())
         }),
         ("invalid recovery snapshot", &|b| {
-            flip(b, trade.last_seq, |len| len - 80)
+            edit_field(b, "seq", |v| {
+                assert_eq!(v[3] as u64, trade.last_seq);
+                v[3] ^= 1;
+            })
         }),
-        ("invalid recovery snapshot", &|b| flip(b, 1, |_| TICK_SIZE)),
+        ("invalid recovery snapshot", &|b| {
+            edit_field(b, "tick_size", |v| v[9] = 0)
+        }),
+        ("missing field", &|b| {
+            edit_field(b, "remaining", |v| v[0] = b'x')
+        }),
         ("incomplete frame", &|b| b.truncate(b.len() - 1)),
         ("trailing snapshot bytes", &|b| {
             b.extend(zstd::encode_all(&[0u8][..], 1).unwrap())

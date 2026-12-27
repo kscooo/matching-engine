@@ -18,11 +18,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{RwLock, oneshot, watch};
 
+use crate::Activation;
 use crate::config::{Entry, LogId, RaftPayload, TypeConfig, Vote, cluster_id};
 use crate::invalid;
 use crate::metrics::{GroupMetrics, monotonic_ns};
 use crate::storage::snapshot::persist;
-use crate::version::{BASELINE, SUPPORTED};
 
 const MAX_SENT_COMMANDS: usize = 1 << 16;
 
@@ -95,7 +95,7 @@ impl LogStore {
             log: Arc::new(RwLock::new(RaftLog::open(Arc::new(config))?)),
             metrics,
             lifetime: watch::channel(()).0,
-            version: Arc::new(AtomicU32::new(BASELINE.log)),
+            version: Arc::new(AtomicU32::new(Activation::default().version)),
         })
     }
 
@@ -112,7 +112,7 @@ impl LogStore {
         }
         for entry in log.read(start, end) {
             let (version, MsgPack(entry)) = entry?.1;
-            if !(BASELINE.log..=SUPPORTED.log).contains(&version) {
+            if version == 0 {
                 return Err(invalid("unsupported WAL format"));
             }
             if let EntryPayload::Normal(RaftPayload::Batch { commands: sent, .. }) = &entry.payload

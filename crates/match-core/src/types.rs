@@ -78,6 +78,7 @@ pub struct ContractRules {
     pub max_slippage_bps: u32,
     pub max_fok_makers: u32,
     pub max_open_orders_per_user: u32,
+    #[serde(default)]
     pub max_open_orders_by_user: BTreeMap<UserId, u32>,
     pub open_at_ns: u64,
     pub close_at_ns: Option<u64>,

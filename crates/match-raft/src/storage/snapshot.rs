@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use crate::Activation;
 use crate::config::{GroupId, Snapshot, SnapshotMeta};
 use crate::invalid;
 use crate::relay::DownstreamBatch;
-use crate::version::{Activation, BASELINE, SUPPORTED, supports};
 
 const MAGIC: &[u8] = b"MATCH-SNAPSHOT\n";
 
@@ -37,7 +37,7 @@ pub(crate) fn seal(header: &Header, state: &State) -> io::Result<Bytes> {
     let mut data = MAGIC.to_vec();
     bincode::serialize_into(&mut data, header).map_err(invalid)?;
     let mut out = BufWriter::new(zstd::Encoder::new(&mut data, 1)?);
-    bincode::serialize_into(&mut out, state).map_err(invalid)?;
+    rmp_serde::encode::write_named(&mut out, state).map_err(invalid)?;
     out.into_inner().map_err(|e| e.into_error())?.finish()?;
     let checksum = Sha256::digest(&data);
     data.extend_from_slice(&checksum);
@@ -54,12 +54,13 @@ pub(crate) fn open(data: &[u8]) -> io::Result<(Header, &[u8])> {
     }
     let mut state = &content[MAGIC.len()..];
     let header: Header = bincode::deserialize_from(&mut state).map_err(invalid)?;
-    let Activation { versions, index } = header.activation;
-    if !supports(SUPPORTED, versions) {
-        return Err(invalid("unsupported snapshot format"));
-    }
-    if (versions == BASELINE) != (index == 0)
-        || index > header.meta.last_log_id.map_or(0, |id| id.index)
+    let a = header.activation;
+    let initial = Activation::default();
+    if a != initial
+        && (a.version <= initial.version
+            || a.build_id == initial.build_id
+            || a.index < u64::from(a.version - initial.version)
+            || a.index > header.meta.last_log_id.map_or(0, |id| id.index))
     {
         return Err(invalid("invalid snapshot activation"));
     }
@@ -68,7 +69,7 @@ pub(crate) fn open(data: &[u8]) -> io::Result<(Header, &[u8])> {
 
 pub(crate) fn decode(state: &[u8]) -> io::Result<State> {
     let mut input = BufReader::new(zstd::Decoder::with_buffer(state)?);
-    let state = bincode::deserialize_from(&mut input).map_err(invalid)?;
+    let state = rmp_serde::from_read(&mut input).map_err(invalid)?;
     if !input.fill_buf()?.is_empty() {
         return Err(invalid("trailing snapshot bytes"));
     }

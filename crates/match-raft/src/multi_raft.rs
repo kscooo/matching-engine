@@ -34,7 +34,6 @@ use crate::state_machine::MatchStateMachine;
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 use crate::upgrade::UpgradeService;
-use crate::version::supports;
 
 const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -280,6 +279,7 @@ impl MultiRaftNode {
         );
         let raft_config = opts.raft_config()?;
         let observer = Arc::new(GroupObserver {
+            build_id: crate::version::build_id().await?,
             node_id,
             group_id,
             metrics: Default::default(),
@@ -429,9 +429,11 @@ impl MultiRaftNode {
             if membership.get_node(&id).is_none() {
                 self.check_peer(g, id, false).await?;
                 let peer = self.router.versions(id, group_id).await;
-                let max = peer.context("learner unavailable")?.supported;
-                let active = g.state_machine.activation().versions;
-                ensure!(supports(max, active), "incompatible learner {id}");
+                let build = peer.context("learner unavailable")?.build_id;
+                ensure!(
+                    build == g.state_machine.version_report().build_id,
+                    "different learner build"
+                );
                 let node = BasicNode::new(&cluster);
                 g.raft.add_learner(id, node, true).await?;
             }

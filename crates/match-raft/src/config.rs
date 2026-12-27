@@ -36,10 +36,10 @@ pub enum RaftPayload {
         timestamp_ns: u64,
         scheduled: bool,
     },
-    ActivateVersion {
+    ActivateUpgrade {
         expected_index: u64,
         membership: LogId,
-        target: crate::Versions,
+        build_id: crate::version::BuildId,
     },
 }
 

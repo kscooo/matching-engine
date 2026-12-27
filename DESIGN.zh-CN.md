@@ -84,11 +84,11 @@ topic 要求 3 副本，`min.insync.replicas=2`，不压实，不允许落后副
 
 ### 升级与重放
 
-Demo 只支持 V1，首次使用这套基线请换空数据目录和新 S3 前缀。改期需要合约已存在、未下币且修订号匹配。[version.rs](./crates/match-raft/src/version.rs) 集中声明撮合规则、WAL 和快照的版本。节点能力由程序决定，换程序不会自动激活。
+每组从 1 开始。配置仅供运维访问的 `upgrade_addr`，先升级 Learner 和 Follower，转移 Leader 后升级原主。所有节点部署同一份可执行文件后，逐组调用一次 [ActivateUpgrade](./crates/match-api/proto/upgrade.proto)，只传 `group_id`。`GetVersion` 可查版本和成员状态。
 
-顶层配置 `upgrade_addr` 可开启独立的 [UpgradeAdmin](./crates/match-api/proto/upgrade.proto) 运维端口，默认关闭。以后先升级 Learner 和 Follower，转移 Leader 后升级原主。逐组用 `GetVersion` 查询，以读到的激活位置和三个目标版本调用 `ActivateVersion`。每项可保持或升一级，所有成员都必须就绪且支持目标。重复请求同一目标返回原位置。
+Leader 核对所有成员的程序 SHA-256、成员配置和激活位置。首次激活或切换构建时，副本应用同一条已提交的 Raft 日志，版本加一。同一构建重试返回原结果。后续快照保存版本、构建标识和激活位置。新快照生成前掉电，恢复旧快照后重放 WAL 到激活记录时再递增。
 
-副本应用已提交的激活日志时复核成员配置和上次激活位置。每条 WAL 记录带格式号，快照保存生效版本和激活位置。若激活后还没打新快照就掉电，先读旧快照，按旧规则重放到激活记录再切换。所有恢复路径都越过该位置后，才能移除旧的读取和执行逻辑。
+本次快照布局变更需用空数据目录和新 S3 前缀。快照正文按字段名编码，新增可选字段用 `Option` 或明确的默认值，缺失必填字段时拒绝恢复。改变字段含义或撮合规则仍需显式迁移或保留激活前的执行逻辑。
 
 ### 快照
 

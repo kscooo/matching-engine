@@ -244,9 +244,8 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
             }
         });
         wait_until!(confirmed.lock().len() > 500);
-        let active = upgrade::activate(&mut admin, match_raft::SUPPORTED)
-            .await
-            .unwrap();
+        let active = upgrade::activate(&admin).await.unwrap();
+        assert_eq!(active.version, 2);
         for server in servers.running.values_mut() {
             server.start_kill().unwrap();
         }

@@ -84,11 +84,11 @@ The project is at an early stage and uses gRPC to get features and recovery righ
 
 ### Upgrades and replay
 
-This demo supports V1 only. Use a fresh data directory and S3 prefix for this baseline. A reschedule requires an existing, listed contract and its current revision. The three numbers in [version.rs](./crates/match-raft/src/version.rs) describe matching rules, WAL records and snapshot bodies. The binary advertises its capabilities. Replacing it leaves the active versions unchanged.
+Groups start at 1. Restrict the optional `upgrade_addr` to operators. Replace learners and followers first, transfer leadership and replace the former leader. Deploy the same executable everywhere. Call [ActivateUpgrade](./crates/match-api/proto/upgrade.proto) once per group with only `group_id`. Use `GetVersion` to inspect progress.
 
-Enable [UpgradeAdmin](./crates/match-api/proto/upgrade.proto) with the optional top-level `upgrade_addr`. Restrict it to operators. During a future rollout, upgrade learners and followers first, transfer leadership, then replace the old leader. Check `GetVersion` per group. Send `ActivateVersion` with the observed activation index and all three targets. Each component may stay or advance one step. All members must be ready and support the target. Retrying the same target returns the original index.
+The leader checks every member's executable SHA-256, membership and activation. Replicas increment the version at the same committed Raft entry on first activation or a change of build. Retrying the current build returns the original result. Snapshots record the version, build ID and activation index. After a crash before the next snapshot, replay from the previous snapshot and advance at the activation entry.
 
-The committed activation takes effect at one Raft index after rechecking membership and the previous activation. Each WAL record carries its format. Snapshots keep the active versions and index. If a crash precedes the next snapshot, replay under the old rules up to the activation. Keep the old readers and rules until all retained recovery paths have moved past it.
+Use a fresh data directory and S3 prefix for this layout. Snapshot bodies use named fields. New fields can use `Option` or explicit defaults. A missing required field fails recovery. Changes to field semantics or matching rules still need migration or the previous logic until activation.
 
 ### Snapshots
 
