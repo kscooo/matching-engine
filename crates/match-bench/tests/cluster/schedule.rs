@@ -61,6 +61,7 @@ async fn orders_and_market_data_follow_the_trading_hours() {
     assert_eq!(desk.ask(9, order(2, Ask)).await, Ok((None, 0, 2)));
     assert_eq!(desk.ask(9, order(3, Bid)).await, Ok((None, 1, 3)));
     wait_until!(unix_ns() >= close);
+    assert_ne!(info(&admin, 9).await.unwrap().status(), Trading);
     let late = desk.ask(9, at(close - 1, order(4, Bid))).await;
     assert_eq!(late, Err(Failure::ContractNotListed));
     let closed = status(&admin, 9, Delisted).await;
@@ -148,9 +149,15 @@ async fn a_batch_uses_the_logged_time_and_queued_orders_cannot_cross_the_deadlin
         assert_eq!(result[0].reject_reason, expected);
     }
     let mut desk = Desk::open(&orders::dial(&nodes[0]).await).await;
+    list(&admin, 10, hours(close, None)).await.unwrap();
+    let refused = Err(Failure::ContractNotListed);
+    assert_eq!(g.batcher.submit(10, order(1, Ask)).await, refused);
     desk.push(9, order(5, Bid));
     wait_until!(stats(&nodes[0]).commands_submitted == 1);
     assert!(unix_ns() < close);
+    wait_until!(unix_ns() >= close);
+    assert_eq!(g.batcher.submit(9, order(6, Bid)).await, refused);
+    assert_eq!(stats(&nodes[0]).commands_submitted, 1);
     assert_eq!(desk.reply().await.1, Err(Failure::ContractNotListed));
     wait_until!(g.active() == 0);
     g.settle(&nodes).await;

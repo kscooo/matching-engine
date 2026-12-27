@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
-use crate::config::{Contracts, MatchRaft, RaftPayload};
+use crate::config::{Contracts, GroupId, MatchRaft, RaftPayload};
 use crate::metrics::monotonic_ns;
 use crate::relay::Outbox;
 use crate::unix_ns;
@@ -46,6 +46,12 @@ struct Pending {
     reply: Reply,
 }
 
+fn trading(contracts: &Contracts, group_id: GroupId, id: ContractId, now: u64) -> bool {
+    let contracts = contracts.read();
+    let served = contracts.get(&id);
+    served.is_some_and(|c| c.listed && c.window.contains(&now) && c.sm.group_id() == group_id)
+}
+
 struct Writer {
     raft: MatchRaft,
     contracts: Contracts,
@@ -78,14 +84,6 @@ impl Writer {
         waited > self.config.max_queue_wait && !cancel
     }
 
-    fn trading(&self, contract_id: ContractId, now: u64) -> bool {
-        let contracts = self.contracts.read();
-        let served = contracts.get(&contract_id);
-        served.is_some_and(|c| {
-            c.listed && c.window.contains(&now) && c.sm.group_id() == self.outbox.observer.group_id
-        })
-    }
-
     async fn write(&self, pending: &mut Vec<Pending>) {
         let metrics = &self.outbox.observer.metrics;
         let start_ns = monotonic_ns();
@@ -100,8 +98,9 @@ impl Writer {
             replies.push(item.reply);
         }
         let timestamp_ns = unix_ns();
+        let group_id = self.outbox.observer.group_id;
         batches.retain(|&contract_id, (_, replies)| {
-            let trading = self.trading(contract_id, timestamp_ns);
+            let trading = trading(&self.contracts, group_id, contract_id, timestamp_ns);
             if !trading {
                 for reply in replies.drain(..) {
                     let _ = reply.send(Err(metrics.failed(Failure::ContractNotListed)));
@@ -158,6 +157,7 @@ impl Writer {
 #[derive(Clone)]
 pub struct CommandBatcher {
     tx: mpsc::Sender<Pending>,
+    contracts: Contracts,
     outbox: Arc<Outbox>,
 }
 
@@ -171,11 +171,16 @@ impl CommandBatcher {
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let writer = Writer {
             raft,
-            contracts,
+            contracts: contracts.clone(),
             config,
             outbox: outbox.clone(),
         };
-        (Self { tx, outbox }, tokio::spawn(writer.run(rx)))
+        let batcher = Self {
+            tx,
+            contracts,
+            outbox,
+        };
+        (batcher, tokio::spawn(writer.run(rx)))
     }
 
     pub async fn submit(
@@ -193,14 +198,23 @@ impl CommandBatcher {
     ) -> Result<impl Future<Output = Result<Executed, Failure>> + use<>, Failure> {
         let metrics = &self.outbox.observer.metrics;
         let failed = |failure| Err(metrics.failed(failure));
+        let now = unix_ns();
         if let MatchCommand::PlaceLimit { timestamp_ns, .. }
         | MatchCommand::PlaceMarket { timestamp_ns, .. } = cmd
-            && timestamp_ns > unix_ns() + MAX_CLOCK_SKEW_NS
+            && timestamp_ns > now + MAX_CLOCK_SKEW_NS
         {
             return failed(Failure::FutureTimestamp);
         }
         if !matches!(cmd, MatchCommand::CancelOrder { .. }) && self.outbox.rejects_orders() {
             return failed(Failure::DownstreamLagging);
+        }
+        if !trading(
+            &self.contracts,
+            self.outbox.observer.group_id,
+            contract_id,
+            now,
+        ) {
+            return failed(Failure::ContractNotListed);
         }
         let (reply, result) = oneshot::channel();
         let item = Pending {

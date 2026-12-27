@@ -167,10 +167,12 @@ impl MatchStateMachine {
     pub fn contract_info(&self, contract_id: ContractId) -> Option<ContractInfo> {
         let inner = self.inner.lock();
         let state = &inner.books.get(&contract_id)?.state;
+        let (now, window) = (unix_ns(), state.rules.window());
         let status = match state.delisted {
             true => ContractStatus::Delisted,
-            false if unix_ns() < state.rules.open_at_ns => ContractStatus::Pending,
-            false => ContractStatus::Trading,
+            false if now < window.start => ContractStatus::Pending,
+            false if now < window.end => ContractStatus::Trading,
+            false => ContractStatus::Closing,
         };
         Some(ContractInfo {
             group_id: self.group_id(),

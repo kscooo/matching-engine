@@ -21,6 +21,7 @@ enum ContractStatus {
   CONTRACT_STATUS_PENDING = 1;
   CONTRACT_STATUS_TRADING = 2;
   CONTRACT_STATUS_DELISTED = 3;
+  CONTRACT_STATUS_CLOSING = 4;
 }
 
 message ContractInfo {

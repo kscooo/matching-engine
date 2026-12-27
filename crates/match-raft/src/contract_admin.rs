@@ -44,7 +44,15 @@ impl ContractAdminService {
         Ok(Leader::There(ContractAdminClient::new(channel)))
     }
 
-    fn contract(&self, id: ContractId) -> Result<MatchStateMachine, Status> {
+    async fn contract(
+        &self,
+        raft: &MatchRaft,
+        id: ContractId,
+    ) -> Result<MatchStateMachine, Status> {
+        let read = timeout(TIMEOUT, raft.ensure_linearizable(ReadPolicy::ReadIndex)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            return Err(Status::unavailable("no leader"));
+        }
         let contracts = self.directory.contracts.read();
         let sm = contracts.get(&id).map(|c| c.sm.clone());
         sm.ok_or_else(|| Status::not_found("the contract was never listed"))
@@ -112,7 +120,7 @@ impl ContractAdmin for ContractAdminService {
             Leader::Here(group_id, raft) => (group_id, raft),
             Leader::There(mut client) => return client.delist_contract(request).await,
         };
-        self.contract(contract_id)?;
+        self.contract(&raft, contract_id).await?;
         let delist = RaftPayload::Delist {
             contract_id,
             timestamp_ns: unix_ns(),
@@ -130,13 +138,8 @@ impl ContractAdmin for ContractAdminService {
             Leader::Here(_, raft) => raft,
             Leader::There(mut client) => return client.get_contract(request).await,
         };
-        let read = timeout(TIMEOUT, raft.ensure_linearizable(ReadPolicy::ReadIndex)).await;
-        if !matches!(read, Ok(Ok(_))) {
-            return Err(Status::unavailable("no leader"));
-        }
-        let info = self
-            .contract(request.contract_id)?
-            .contract_info(request.contract_id);
+        let sm = self.contract(&raft, request.contract_id).await?;
+        let info = sm.contract_info(request.contract_id);
         let info = info.ok_or_else(|| Status::not_found("the contract was never listed"))?;
         Ok(Response::new(info))
     }
