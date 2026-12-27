@@ -1,5 +1,6 @@
 mod batcher;
 mod config;
+mod contract_admin;
 mod market_data;
 pub mod metrics;
 mod multi_raft;

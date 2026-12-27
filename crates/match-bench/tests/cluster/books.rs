@@ -392,6 +392,7 @@ impl Market {
             max_fok_makers: rng.gen_range(1..=6),
             max_open_orders_per_user: rng.gen_range(2..=5),
             max_open_orders_by_user: [(1, 8), (2, 1)].into(),
+            ..Default::default()
         };
         assert!(rules.valid());
         Self {

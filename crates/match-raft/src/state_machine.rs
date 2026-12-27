@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, ensure};
 use futures::{Stream, TryStreamExt};
-use match_api::Executed;
+use match_api::proto::{ContractInfo, ContractStatus};
+use match_api::{Executed, Wire};
 use match_core::{
     BookSnapshot, ContractId, ContractRules, Depth, EventKind, OrderBook, RejectReason,
 };
@@ -20,21 +21,22 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use crate::config::{
     Contracts, Entry, GroupId, LogId, MatchRaft, NodeRole, RaftPayload, ServedContract, Snapshot,
     SnapshotData, SnapshotMeta, StoredMembership, TypeConfig, cluster_id,
 };
-use crate::invalid;
 use crate::market_data::Feeds;
 use crate::metrics::{GroupObserver, monotonic_ns};
 use crate::relay::{DownstreamBatch, Outbox};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 use crate::storage::snapshot::{self, Header, State, index_of};
+use crate::{invalid, unix_ns};
 
 const RETRY: Duration = Duration::from_millis(100);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Metrics = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
 
@@ -126,10 +128,52 @@ impl MatchStateMachine {
             }
             let served = ServedContract {
                 listed: !book.state.delisted,
+                window: book.state.rules.window(),
                 sm: self.clone(),
             };
             contracts.insert(id, served);
         }
+    }
+
+    pub(crate) async fn delist_on_time(self, raft: MatchRaft) {
+        loop {
+            sleep(RETRY).await;
+            if raft.as_leader().is_err() {
+                continue;
+            }
+            let timestamp_ns = unix_ns();
+            let mut due = Vec::new();
+            for (&id, c) in &*self.contracts.read() {
+                if c.listed && c.window.end <= timestamp_ns && c.sm.group_id() == self.group_id() {
+                    due.push(id);
+                }
+            }
+            for contract_id in due {
+                let delist = RaftPayload::Delist {
+                    contract_id,
+                    timestamp_ns,
+                    scheduled: true,
+                };
+                let _ = timeout(WRITE_TIMEOUT, raft.client_write(delist)).await;
+            }
+        }
+    }
+
+    pub fn contract_info(&self, contract_id: ContractId) -> Option<ContractInfo> {
+        let inner = self.inner.lock();
+        let state = &inner.books.get(&contract_id)?.state;
+        let status = match state.delisted {
+            true => ContractStatus::Delisted,
+            false if unix_ns() < state.rules.open_at_ns => ContractStatus::Pending,
+            false => ContractStatus::Trading,
+        };
+        Some(ContractInfo {
+            group_id: self.group_id(),
+            status: status.into(),
+            revision: state.revision,
+            last_seq: state.next_seq - 1,
+            rules: Some(state.rules.clone().encode()),
+        })
     }
 
     pub fn group_id(&self) -> GroupId {
@@ -287,9 +331,19 @@ impl MatchStateMachine {
                 };
                 (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
             }
-            EntryPayload::Normal(RaftPayload::List { contract_id, rules }) if rules.valid() => {
+            EntryPayload::Normal(RaftPayload::List {
+                contract_id,
+                rules,
+                expected_revision,
+                timestamp_ns,
+            }) if rules.valid() => {
                 let book = inner.books.entry(contract_id);
                 let book = book.or_insert_with(|| OrderBook::new(contract_id, rules.clone()));
+                let state = &mut book.state;
+                if state.revision == 0 || state.reschedule(&rules, expected_revision, timestamp_ns)
+                {
+                    state.revision = index;
+                }
                 if !book.state.delisted && book.state.rules == rules {
                     responses.push(respond(book, index, Ok(0)));
                 }
@@ -298,9 +352,12 @@ impl MatchStateMachine {
             EntryPayload::Normal(RaftPayload::Delist {
                 contract_id,
                 timestamp_ns,
+                scheduled,
             }) => {
                 let run = |book: &mut OrderBook| {
-                    book.delist();
+                    if !scheduled || book.state.rules.window().end <= timestamp_ns {
+                        book.delist();
+                    }
                     vec![respond(book, index, Ok(0))]
                 };
                 (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;

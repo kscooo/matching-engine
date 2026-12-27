@@ -1,13 +1,22 @@
 use match_api::Wire;
+use match_api::proto::contract_admin_client::ContractAdminClient;
 use match_api::proto::{ContractReply, ContractRequest, ListContractRequest};
 use match_core::CancelReason;
+use tonic::transport::Channel;
 use tonic::{Code, Response, Status};
 
 use super::market_data::{dial as watch, follow, pull, updates};
-use super::orders::{Client, Desk, dial};
+use super::orders::Desk;
 use super::*;
 
 const BIG: u64 = 1 << 63;
+
+pub(super) type Admin = ContractAdminClient<Channel>;
+
+pub(super) async fn dial(n: &MultiRaftNode) -> Admin {
+    let (addr, _) = n.serve_admin("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    Admin::connect(format!("http://{addr}")).await.unwrap()
+}
 
 fn strict() -> ContractRules {
     ContractRules {
@@ -18,7 +27,7 @@ fn strict() -> ContractRules {
     }
 }
 
-async fn answer(
+pub(super) async fn answer(
     call: impl Future<Output = Result<Response<ContractReply>, Status>>,
 ) -> Result<ContractReply, Status> {
     let reply = timeout(Duration::from_secs(1), call).await;
@@ -27,18 +36,28 @@ async fn answer(
 }
 
 pub(super) async fn list(
-    client: &Client,
+    client: &Admin,
     contract_id: u32,
     rules: ContractRules,
+) -> Result<ContractReply, Status> {
+    replan(client, contract_id, rules, 0).await
+}
+
+pub(super) async fn replan(
+    client: &Admin,
+    contract_id: u32,
+    rules: ContractRules,
+    expected_revision: u64,
 ) -> Result<ContractReply, Status> {
     let request = ListContractRequest {
         contract_id,
         rules: Some(rules.encode()),
+        expected_revision,
     };
     answer(client.clone().list_contract(request)).await
 }
 
-pub(super) async fn delist(client: &Client, contract_id: u32) -> Result<ContractReply, Status> {
+pub(super) async fn delist(client: &Admin, contract_id: u32) -> Result<ContractReply, Status> {
     let request = ContractRequest { contract_id };
     answer(client.clone().delist_contract(request)).await
 }
@@ -61,7 +80,7 @@ async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
     let nodes = net.start(roles, plain, |_| mq.clone()).await;
     let g = group(&nodes[0]);
     let clients = join_all(nodes.iter().map(dial)).await;
-    let mut desk = Desk::open(&clients[3]).await;
+    let mut desk = Desk::open(&orders::dial(&nodes[3]).await).await;
     let refused = desk.ask(9, order(1, Ask)).await;
     assert_eq!(refused, Err(Failure::ContractNotListed));
     let feeds = watch(&nodes[3]).await;
@@ -103,8 +122,8 @@ async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
     feed.until(left.seq).await;
     assert_eq!(follow(Depth::default(), &feed.items), left);
     let late = [order(70, Ask), cancel(2, 2), amend(2, 2, 90, 1)];
-    for client in &clients {
-        let mut desk = Desk::open(client).await;
+    for n in &nodes {
+        let mut desk = Desk::open(&orders::dial(n).await).await;
         for cmd in late {
             let refused = desk.ask(9, cmd).await;
             assert_eq!(refused, Err(Failure::ContractNotListed));
@@ -181,8 +200,8 @@ async fn listing_requests_can_be_repeated_and_conflicts_are_refused() {
         qty_step: 0,
         ..strict()
     };
-    for (gone, client) in (5..).zip(&clients) {
-        let mut desk = Desk::open(client).await;
+    for (gone, (client, n)) in (5..).zip(clients.iter().zip(&nodes)) {
+        let mut desk = Desk::open(&orders::dial(n).await).await;
         for (contract, group) in [(1, 2), (9, 2), (10, 1), (19, 1), (gone, 2)] {
             let mut listed = None;
             wait_until!({
@@ -234,6 +253,8 @@ async fn listing_requests_can_be_repeated_and_conflicts_are_refused() {
     let unchecked = RaftPayload::List {
         contract_id: 11,
         rules: invalid,
+        expected_revision: 0,
+        timestamp_ns: unix_ns(),
     };
     let g = group(&nodes[leader]);
     assert!(g.write(unchecked).await.is_empty());
@@ -271,7 +292,7 @@ async fn listings_survive_a_wal_replay_and_a_snapshot() {
     let (g, lagging) = (all[leading], next as u64 + 1);
     net.isolate(lagging);
     let client = dial(&nodes[leading]).await;
-    let mut desk = Desk::open(&client).await;
+    let mut desk = Desk::open(&orders::dial(&nodes[leading]).await).await;
     for contract in [5, 6] {
         list(&client, contract, strict()).await.unwrap();
         let resting = gtc(1, Ask, 1_000, BIG);
@@ -296,7 +317,7 @@ async fn listings_survive_a_wal_replay_and_a_snapshot() {
         wait_until!(group(n).hash() == hash);
     }
     for n in &nodes {
-        let mut desk = Desk::open(&dial(n).await).await;
+        let mut desk = Desk::open(&orders::dial(n).await).await;
         wait_until!(desk.ask(7, cancel(1, 1)).await.is_ok());
         for gone in [5, 6] {
             let refused = desk.ask(gone, cancel(1, 1)).await;
@@ -317,12 +338,13 @@ async fn delisting_under_load_answers_every_order_and_leaves_none_behind() {
     let nodes = net.start(VOTERS, plain, |_| mq.clone()).await;
     let g = group(&nodes[0]);
     let clients = join_all(nodes.iter().map(dial)).await;
+    let orders = join_all(nodes.iter().map(orders::dial)).await;
     let mut ends = vec![];
     for round in 1..=3u64 {
         let contract = 8 + round as u32;
         let listed = list(&clients[0], contract, Default::default()).await;
         applied(&nodes, &listed.unwrap()).await;
-        let load = async |(user, client): (u64, &Client)| {
+        let load = async |(user, client): (u64, &orders::Client)| {
             let mut desk = Desk::open(client).await;
             let mut ran = 0;
             for n in 0..200 {
@@ -347,7 +369,7 @@ async fn delisting_under_load_answers_every_order_and_leaves_none_behind() {
                 .await
                 .unwrap()
         };
-        let (ran, gone) = tokio::join!(join_all((1..).zip(&clients).map(load)), stop);
+        let (ran, gone) = tokio::join!(join_all((1..).zip(&orders).map(load)), stop);
         assert!(ran.iter().sum::<usize>() < 200 * 32 * 3);
         applied(&nodes, &gone).await;
         ends.push((contract, gone.last_seq));
@@ -412,7 +434,7 @@ async fn listing_continues_after_a_leader_is_lost() {
             wait_until!(list(client, contract, rules.clone()).await.is_ok());
         };
         tokio::join!(lose, listed);
-        let mut desk = Desk::open(client).await;
+        let mut desk = Desk::open(&orders::dial(&nodes[from]).await).await;
         let resting = gtc(round + 1, Ask, 1_000, BIG);
         wait_until!(desk.ask(contract, resting).await.is_ok());
         wait_until!(delist(client, contract).await.is_ok());

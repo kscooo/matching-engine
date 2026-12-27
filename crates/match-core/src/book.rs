@@ -104,6 +104,7 @@ impl Index {
 pub struct BookState {
     pub contract_id: ContractId,
     pub rules: ContractRules,
+    pub revision: u64,
     pub delisted: bool,
     pub next_seq: u64,
     pub next_update_seq: u64,
@@ -118,6 +119,25 @@ pub struct BookState {
 impl BookState {
     pub fn valid(&self) -> bool {
         self.rules.valid() && self.next_seq.min(self.next_update_seq) > 0
+    }
+
+    pub fn reschedule(&mut self, rules: &ContractRules, expected: u64, now: u64) -> bool {
+        let now = now.max(self.timestamp_ns);
+        let (old, new) = (self.rules.window(), rules.window());
+        let same_rules = ContractRules {
+            open_at_ns: old.start,
+            close_at_ns: self.rules.close_at_ns,
+            ..rules.clone()
+        } == self.rules;
+        let allowed = same_rules
+            && old != new
+            && expected == self.revision
+            && now < old.end
+            && (now < old.start || new.start == old.start);
+        if allowed {
+            self.rules = rules.clone();
+        }
+        allowed
     }
 
     fn emit(&mut self, kind: EventKind) {
@@ -198,6 +218,7 @@ impl OrderBook {
             state: BookState {
                 contract_id,
                 rules,
+                revision: 0,
                 delisted: false,
                 next_seq: 1,
                 next_update_seq: 1,
@@ -295,6 +316,9 @@ impl OrderBook {
     fn try_execute(&mut self, cmd: MatchCommand) -> Result<u32, RejectReason> {
         if self.state.delisted {
             return Err(RejectReason::ContractDelisted);
+        }
+        if !(self.state.rules.window()).contains(&self.state.timestamp_ns) {
+            return Err(RejectReason::ContractNotOpen);
         }
         let order = match cmd {
             MatchCommand::CancelOrder { order_id, user_id } => {

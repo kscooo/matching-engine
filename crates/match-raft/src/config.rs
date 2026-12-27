@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use match_api::Executed;
@@ -28,10 +28,13 @@ pub enum RaftPayload {
     List {
         contract_id: ContractId,
         rules: ContractRules,
+        expected_revision: u64,
+        timestamp_ns: u64,
     },
     Delist {
         contract_id: ContractId,
         timestamp_ns: u64,
+        scheduled: bool,
     },
 }
 
@@ -84,6 +87,7 @@ pub(crate) struct ServedGroup {
 #[derive(Clone)]
 pub(crate) struct ServedContract {
     pub listed: bool,
+    pub window: Range<u64>,
     pub sm: MatchStateMachine,
 }
 

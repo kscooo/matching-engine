@@ -306,6 +306,8 @@ async fn random_faults_never_change_what_was_matched() {
     let (mut trades, mut amends) = (0, 0);
     for contract in [1, 2] {
         let mut book = OrderBook::new(contract, rules.clone());
+        let listed = last.state_machine.contract_info(contract).unwrap();
+        book.state.revision = listed.revision;
         let events = mq.of(contract);
         let mut stream = &events[..];
         while !stream.is_empty() {

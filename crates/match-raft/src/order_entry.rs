@@ -2,33 +2,26 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::ready;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::stream::{self, BoxStream, FuturesUnordered};
 use futures::{FutureExt, StreamExt};
 use match_api::proto::order_entry_client::OrderEntryClient;
 use match_api::proto::order_entry_server::OrderEntry;
 use match_api::proto::order_reply::Result as Outcome;
-use match_api::proto::{
-    ContractReply, ContractRequest, Failure, ListContractRequest, OrderReply, OrderRequest,
-};
+use match_api::proto::{Failure, OrderReply, OrderRequest};
 use match_api::{Executed, Wire};
-use match_core::{ContractId, ContractRules};
-use openraft::errors::{ClientWriteError, ForwardToLeader, RaftError};
+use openraft::errors::ForwardToLeader;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::{
     OwnedPermit, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
-use tokio::time::timeout;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::config::{Directory, GroupId, MatchRaft, NodeId, RaftPayload, TypeConfig};
+use crate::config::{Directory, NodeId, TypeConfig};
 use crate::network::{GrpcRouter, Lane};
-use crate::unix_ns;
 
 const MAX_IN_FLIGHT: usize = 8192;
-const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Reply = Result<OrderReply, Status>;
 type Client = OrderEntryClient<Channel>;
@@ -206,51 +199,6 @@ impl OrderEntryService {
         };
         self.remote(forward).ok_or(Failure::NoLeader)
     }
-
-    fn leader(&self, group_id: GroupId) -> Result<Leader<MatchRaft>, Status> {
-        let groups = self.directory.groups.read();
-        let raft = groups.get(&group_id).map(|group| group.raft.clone());
-        let raft = raft.ok_or_else(|| Status::not_found(format!("no group {group_id} here")))?;
-        match raft.as_leader() {
-            Ok(_) => Ok(Leader::Here(raft)),
-            Err(forward) => {
-                let remote = self.remote(forward);
-                remote.ok_or_else(|| Status::unavailable("no leader"))
-            }
-        }
-    }
-
-    fn group_of(&self, contract_id: ContractId) -> Option<GroupId> {
-        let contracts = self.directory.contracts.read();
-        contracts.get(&contract_id).map(|c| c.sm.group_id())
-    }
-}
-
-async fn write(
-    raft: MatchRaft,
-    group_id: GroupId,
-    payload: RaftPayload,
-) -> Result<Response<ContractReply>, Status> {
-    let unknown = |e: &dyn ToString| {
-        let reason = e.to_string();
-        Status::unknown(format!("the outcome is unknown, send it again: {reason}"))
-    };
-    let written = timeout(LISTING_TIMEOUT, raft.client_write(payload)).await;
-    let written = written.map_err(|e| unknown(&e))?.map_err(|e| match e {
-        RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
-            Status::unavailable("no leader")
-        }
-        e => unknown(&e),
-    })?;
-    let applied = written.response().first();
-    let applied = applied.ok_or_else(|| {
-        Status::already_exists("the contract is delisted, or listed with different rules")
-    })?;
-    Ok(Response::new(ContractReply {
-        group_id,
-        log_index: applied.log_index,
-        last_seq: applied.last_seq,
-    }))
 }
 
 #[tonic::async_trait]
@@ -265,50 +213,5 @@ impl OrderEntry for OrderEntryService {
         tokio::spawn(self.clone().serve(requests.into_inner(), replies));
         let ready = stream::poll_fn(move |cx| ready.poll_recv(cx));
         Ok(Response::new(ready.boxed()))
-    }
-
-    async fn list_contract(
-        &self,
-        request: Request<ListContractRequest>,
-    ) -> Result<Response<ContractReply>, Status> {
-        let request = request.into_inner();
-        let contract_id = request.contract_id;
-        let group_id = {
-            let groups = self.directory.groups.read();
-            let mut groups = groups.iter();
-            let owner = groups.find(|(_, group)| group.contract_range.contains(&contract_id));
-            owner.map(|(&group_id, _)| group_id)
-        };
-        let group_id =
-            group_id.ok_or_else(|| Status::not_found("no group here takes this contract"))?;
-        let raft = match self.leader(group_id)? {
-            Leader::Here(raft) => raft,
-            Leader::There(_, mut client) => return client.list_contract(request).await,
-        };
-        let rules = request.rules.and_then(Wire::decode);
-        let rules = rules.filter(ContractRules::valid);
-        let rules = rules.ok_or_else(|| Status::invalid_argument("invalid contract rules"))?;
-        write(raft, group_id, RaftPayload::List { contract_id, rules }).await
-    }
-
-    async fn delist_contract(
-        &self,
-        request: Request<ContractRequest>,
-    ) -> Result<Response<ContractReply>, Status> {
-        let request = request.into_inner();
-        let contract_id = request.contract_id;
-        let group_id = self.group_of(contract_id);
-        let group_id =
-            group_id.ok_or_else(|| Status::not_found("the contract was never listed"))?;
-        let raft = match self.leader(group_id)? {
-            Leader::Here(raft) => raft,
-            Leader::There(_, mut client) => return client.delist_contract(request).await,
-        };
-        let timestamp_ns = unix_ns();
-        let payload = RaftPayload::Delist {
-            contract_id,
-            timestamp_ns,
-        };
-        write(raft, group_id, payload).await
     }
 }

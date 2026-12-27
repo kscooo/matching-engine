@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package exchange.v1;
+
+import "market_data.proto";
+
+service ContractAdmin {
+  rpc ListContract(ListContractRequest) returns (ContractReply);
+  rpc DelistContract(ContractRequest) returns (ContractReply);
+  rpc GetContract(ContractRequest) returns (ContractInfo);
+}
+
+message ListContractRequest {
+  uint32 contract_id = 1;
+  ContractRules rules = 2;
+  uint64 expected_revision = 3;
+}
+
+enum ContractStatus {
+  CONTRACT_STATUS_UNSPECIFIED = 0;
+  CONTRACT_STATUS_PENDING = 1;
+  CONTRACT_STATUS_TRADING = 2;
+  CONTRACT_STATUS_DELISTED = 3;
+}
+
+message ContractInfo {
+  uint32 group_id = 1;
+  ContractStatus status = 2;
+  uint64 revision = 3;
+  uint64 last_seq = 4;
+  ContractRules rules = 5;
+}
+
+message ContractReply {
+  uint32 group_id = 1;
+  uint64 log_index = 2;
+  uint64 last_seq = 3;
+}
+
+message ContractRules {
+  sint64 tick_size = 1;
+  uint64 qty_step = 2;
+  uint64 min_qty = 3;
+  uint64 max_limit_qty = 4;
+  uint64 max_market_qty = 5;
+  Uint128 min_notional = 6;
+  uint32 max_slippage_bps = 7;
+  uint32 max_fok_makers = 8;
+  uint32 max_open_orders_per_user = 9;
+  map<uint64, uint32> max_open_orders_by_user = 10;
+  uint64 open_at_ns = 11;
+  optional uint64 close_at_ns = 12;
+}

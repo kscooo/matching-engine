@@ -7,15 +7,19 @@ English | [简体中文](./DESIGN.zh-CN.md)
 ```mermaid
 flowchart LR
     G["Gateway"] -->|orders over gRPC, any node| V["3 voters<br>one of them leads"]
+    A["Listing service"] -->|ContractAdmin| V
+    A -->|trading window| G
+    A -->|trading window| D["Market data service"]
     V -->|leader delivers events| MQ[("Kafka / Redpanda")]
     V -->|log| S["Snapshot Learner"] -->|snapshots| S3[("S3")] --> V
-    V -->|log| M["Market Data Learner"] -->|market data over gRPC| U["Market data service, internal market makers"]
+    V -->|log| M["Market Data Learner"] -->|market data over gRPC| D
+    M -->|market data over gRPC| U["Internal market makers"]
 ```
 
 - **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. Matching therefore never reads the local clock, uses floating point, iterates over a hash map or depends on local configuration, and all nodes must run the same version.
 - **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space.
 - **Learners**　The Snapshot Learner builds snapshots, the Market Data Learner pushes market data. They do not vote and cannot become voters. They can share machines with voters, so three machines are enough.
-- **Gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine handles only orders, amends, cancels and delivery.
+- **Gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine enforces trading windows, matches orders and delivers events.
 - **Network**　Nodes also talk to each other over gRPC. All ports are plaintext without authentication, so deploy only in an isolated network.
 
 ### Order entry
@@ -29,18 +33,20 @@ The `OrderEntry` service is in [order_entry.proto](./crates/match-api/proto/orde
 | `Executed` | Yes | A nonzero `reject_reason` means a business rule refused it |
 | `OUTCOME_UNKNOWN`, or no reply when the stream breaks | **Not certain** | Follow [when the outcome is unknown](#order-time-and-deduplication) |
 | `NO_LEADER`, `BUSY`, `QUEUE_TIMEOUT`, `DOWNSTREAM_LAGGING` | No | Send it again unchanged later |
-| `CONTRACT_NOT_LISTED` | No | Not listed, delisted, not on this node, or this node is a few milliseconds behind |
+| `CONTRACT_NOT_LISTED` | No | Unknown contract, outside trading hours, delisted, or this node has yet to catch up |
 | `INVALID_REQUEST`, `FUTURE_TIMESTAMP` | No | Fix it first |
 
 Each group has one bounded queue of 8,192 commands by default, and a full queue returns `BUSY`. Every round takes the queued commands and writes one log entry per contract. New orders and amends queued for more than 5 s return `QUEUE_TIMEOUT`, cancels are exempt. The engine never retries by itself, which would reorder the commands of a user.
 
 ### Listing and delisting
 
-`ListContract` and `DelistContract` belong to the same service. Each is one Raft log entry that takes effect at the same position on every replica, without a restart, and repeating a request gives the same result.
+The listing service distributes the plan from the admin console to matching, the gateway and market data independently. Matching serves [ContractAdmin](./crates/match-api/proto/contract_admin.proto) on `admin_addr`. The order port only serves `Submit`. Any node hosting the ID range can forward an admin request to the leader. Keep the Raft port private to the cluster since it also accepts forwarded requests. A successful write confirms that this Raft group has committed and applied the change. Other services acknowledge separately.
 
-- **Listing**　Carries the contract ID and the trading rules. Each group owns a range of IDs, set as `contract_range` in the config, and the ID decides the group. An ID that is delisted or listed with other rules returns `ALREADY_EXISTS`.
-- **Delisting**　Stops new orders and cancels every resting order, with one event of reason `ContractDelisted` each. A consumer that has processed the `last_seq` of the reply knows the book is empty. The other contracts of the group wait for it, about 0.1 s for a million orders.
-- **IDs are not reused**　A delisted ID cannot be listed again, or late orders for the old contract would trade in the new one. To relaunch a contract or change its rules, the gateway takes a new ID.
+- **Schedule**　`ListContract` assigns the ID to its `contract_range`. The rules carry `open_at_ns` and `close_at_ns` in Unix nanoseconds. A zero or past opening time opens immediately. Otherwise the contract is `PENDING` and subscribers can follow the empty book. The closing time is optional and must be later than both opening and the current time. Repeating the same request preserves the book.
+- **Reschedule**　Send `ListContract` again with the new times and the `revision` from `GetContract` as `expected_revision`. The opening time is fixed once trading starts, and an expired contract cannot be extended. A stale revision or any other rule change returns `ALREADY_EXISTS`.
+- **Order admission**　Trading uses `[open_at_ns, close_at_ns)`. The leader checks its own clock when it forms a batch and answers `CONTRACT_NOT_LISTED` outside the window, so opening needs no log entry. The batch time is replicated and every replica rechecks it. Commands outside the window get `ContractNotOpen`. Synchronize voter clocks.
+- **Scheduled delisting**　The leader checks every 100 ms and writes a delisting entry once the time has passed, even when there are no orders. The entry has no effect if the contract was rescheduled first. Schedules recover from snapshots and the WAL, and a missed delisting runs after a restart or failover.
+- **Emergency stop**　`DelistContract` takes effect at once on a pending or trading contract. Both kinds of delisting cancel every resting order with reason `ContractDelisted`. Consuming through the `last_seq` read in status `DELISTED` confirms an empty book. Other contracts in the group wait for cancellation, about 0.1 s for a million orders. To relaunch or change rules, the listing service assigns a fresh ID so late orders cannot trade in the new book.
 - **Ranges are fixed**　Group IDs must be unique and ranges must not overlap. A node refuses to start when the range of an existing group has changed, so leave enough room from the start.
 
 ### Delivery
@@ -72,13 +78,13 @@ Book changes stay out of the MQ. Every node except the leader provides them over
 
 ### Performance trade-offs
 
-The project is at an early stage and uses gRPC to get features and recovery right first. On one machine an order takes about 1.4 ms from submit to reply. The WAL sync takes about 0.8 ms of that and one gRPC hop only about 15 µs, so the disk path comes first, then Aeron and pinned threads.
+The project is at an early stage and uses gRPC to get features and recovery right first. On one machine an order takes about 1.4 ms from submit to reply. The WAL sync takes about 0.8 ms of that and a one-way gRPC message only about 15 µs, so the disk path comes first, then the transport. Processes on one machine will then use shared memory, which bypasses the kernel. Traffic between machines will use UDP, with retransmission and flow control in user space. Pinned threads will poll for messages, which avoids thread wake-ups. Aeron is a ready-made implementation of this approach.
 
 ## 2. Storage and recovery
 
 ### Snapshots
 
-A snapshot holds all order books executed up to one log entry and the unconfirmed events. A million orders hold the lock for 0.1 s, so only the Snapshot Learner builds snapshots, after 128 MiB of new WAL or every 5 minutes.
+A snapshot holds all order books, trading schedules and unconfirmed events through one log entry. A million orders hold the lock for 0.1 s, so only the Snapshot Learner builds snapshots, after 128 MiB of new WAL or every 5 minutes.
 
 1. The learner decodes the snapshot again and writes it to disk only if it equals the frozen state. Otherwise it stops the group.
 2. It uploads to `<prefix>/market-<group_id>.snapshot` in S3, conditional on the ETag, so an old snapshot cannot replace a newer one.

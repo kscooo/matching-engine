@@ -78,10 +78,12 @@ impl Writer {
         waited > self.config.max_queue_wait && !cancel
     }
 
-    fn listed(&self, contract_id: ContractId) -> bool {
+    fn trading(&self, contract_id: ContractId, now: u64) -> bool {
         let contracts = self.contracts.read();
         let served = contracts.get(&contract_id);
-        served.is_some_and(|c| c.listed && c.sm.group_id() == self.outbox.observer.group_id)
+        served.is_some_and(|c| {
+            c.listed && c.window.contains(&now) && c.sm.group_id() == self.outbox.observer.group_id
+        })
     }
 
     async fn write(&self, pending: &mut Vec<Pending>) {
@@ -97,14 +99,15 @@ impl Writer {
             commands.push(item.cmd);
             replies.push(item.reply);
         }
+        let timestamp_ns = unix_ns();
         batches.retain(|&contract_id, (_, replies)| {
-            let listed = self.listed(contract_id);
-            if !listed {
+            let trading = self.trading(contract_id, timestamp_ns);
+            if !trading {
                 for reply in replies.drain(..) {
                     let _ = reply.send(Err(metrics.failed(Failure::ContractNotListed)));
                 }
             }
-            listed
+            trading
         });
         if batches.is_empty() {
             return;
@@ -112,7 +115,6 @@ impl Writer {
         let count: usize = batches.values().map(|(commands, _)| commands.len()).sum();
         metrics.batch_size.record(count as u64);
         metrics.entries_per_batch.record(batches.len() as u64);
-        let timestamp_ns = unix_ns();
         let batches = batches
             .into_iter()
             .map(|(contract_id, (commands, replies))| {

@@ -1,0 +1,143 @@
+use std::time::Duration;
+
+use match_api::Wire;
+use match_api::proto::contract_admin_client::ContractAdminClient;
+use match_api::proto::contract_admin_server::ContractAdmin;
+use match_api::proto::{ContractInfo, ContractReply, ContractRequest, ListContractRequest};
+use match_core::{ContractId, ContractRules};
+use openraft::ReadPolicy;
+use openraft::errors::{ClientWriteError, RaftError};
+use tokio::time::timeout;
+use tonic::transport::Channel;
+use tonic::{Request, Response, Status};
+
+use crate::config::{Directory, GroupId, MatchRaft, RaftPayload};
+use crate::network::{GrpcRouter, Lane};
+use crate::state_machine::MatchStateMachine;
+use crate::unix_ns;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+enum Leader {
+    Here(GroupId, MatchRaft),
+    There(ContractAdminClient<Channel>),
+}
+
+#[derive(Clone)]
+pub(crate) struct ContractAdminService {
+    pub directory: Directory,
+    pub router: Option<GrpcRouter>,
+}
+
+impl ContractAdminService {
+    fn leader(&self, id: ContractId) -> Result<Leader, Status> {
+        let groups = self.directory.groups.read();
+        let owner = groups.iter().find(|(_, g)| g.contract_range.contains(&id));
+        let (&group_id, group) =
+            owner.ok_or_else(|| Status::not_found("no group here takes this contract"))?;
+        let Err(forward) = group.raft.as_leader() else {
+            return Ok(Leader::Here(group_id, group.raft.clone()));
+        };
+        let peer = forward.leader_id.zip(self.router.as_ref());
+        let channel = peer.and_then(|(peer, router)| router.channel(peer, Lane::Orders).ok());
+        let channel = channel.ok_or_else(|| Status::unavailable("no leader"))?;
+        Ok(Leader::There(ContractAdminClient::new(channel)))
+    }
+
+    fn contract(&self, id: ContractId) -> Result<MatchStateMachine, Status> {
+        let contracts = self.directory.contracts.read();
+        let sm = contracts.get(&id).map(|c| c.sm.clone());
+        sm.ok_or_else(|| Status::not_found("the contract was never listed"))
+    }
+}
+
+async fn write(
+    raft: MatchRaft,
+    group_id: GroupId,
+    payload: RaftPayload,
+) -> Result<Response<ContractReply>, Status> {
+    let unknown = |e: &dyn ToString| {
+        let reason = e.to_string();
+        Status::unknown(format!("the outcome is unknown, send it again: {reason}"))
+    };
+    let written = timeout(TIMEOUT, raft.client_write(payload)).await;
+    let written = written.map_err(|e| unknown(&e))?.map_err(|e| match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
+            Status::unavailable("no leader")
+        }
+        e => unknown(&e),
+    })?;
+    let applied = written.response().first();
+    let applied = applied.ok_or_else(|| {
+        Status::already_exists("the contract is delisted, or listed with another plan")
+    })?;
+    Ok(Response::new(ContractReply {
+        group_id,
+        log_index: applied.log_index,
+        last_seq: applied.last_seq,
+    }))
+}
+
+#[tonic::async_trait]
+impl ContractAdmin for ContractAdminService {
+    async fn list_contract(
+        &self,
+        request: Request<ListContractRequest>,
+    ) -> Result<Response<ContractReply>, Status> {
+        let request = request.into_inner();
+        let contract_id = request.contract_id;
+        let (group_id, raft) = match self.leader(contract_id)? {
+            Leader::Here(group_id, raft) => (group_id, raft),
+            Leader::There(mut client) => return client.list_contract(request).await,
+        };
+        let timestamp_ns = unix_ns();
+        let rules = request.rules.and_then(Wire::decode);
+        let rules = rules.filter(|r: &ContractRules| r.valid() && timestamp_ns < r.window().end);
+        let list = RaftPayload::List {
+            contract_id,
+            rules: rules.ok_or_else(|| Status::invalid_argument("invalid contract rules"))?,
+            expected_revision: request.expected_revision,
+            timestamp_ns,
+        };
+        write(raft, group_id, list).await
+    }
+
+    async fn delist_contract(
+        &self,
+        request: Request<ContractRequest>,
+    ) -> Result<Response<ContractReply>, Status> {
+        let request = request.into_inner();
+        let contract_id = request.contract_id;
+        let (group_id, raft) = match self.leader(contract_id)? {
+            Leader::Here(group_id, raft) => (group_id, raft),
+            Leader::There(mut client) => return client.delist_contract(request).await,
+        };
+        self.contract(contract_id)?;
+        let delist = RaftPayload::Delist {
+            contract_id,
+            timestamp_ns: unix_ns(),
+            scheduled: false,
+        };
+        write(raft, group_id, delist).await
+    }
+
+    async fn get_contract(
+        &self,
+        request: Request<ContractRequest>,
+    ) -> Result<Response<ContractInfo>, Status> {
+        let request = request.into_inner();
+        let raft = match self.leader(request.contract_id)? {
+            Leader::Here(_, raft) => raft,
+            Leader::There(mut client) => return client.get_contract(request).await,
+        };
+        let read = timeout(TIMEOUT, raft.ensure_linearizable(ReadPolicy::ReadIndex)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            return Err(Status::unavailable("no leader"));
+        }
+        let info = self
+            .contract(request.contract_id)?
+            .contract_info(request.contract_id);
+        let info = info.ok_or_else(|| Status::not_found("the contract was never listed"))?;
+        Ok(Response::new(info))
+    }
+}

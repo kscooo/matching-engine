@@ -27,6 +27,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub raft_addr: SocketAddr,
     pub order_addr: SocketAddr,
+    pub admin_addr: Option<SocketAddr>,
     pub market_data_addr: SocketAddr,
     pub kafka: Kafka,
     pub s3: Option<S3>,
@@ -138,6 +139,10 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
     }
     let (raft, _) = node.serve(config.raft_addr).await?;
     let (orders, _) = node.serve_orders(config.order_addr).await?;
+    if let Some(addr) = config.admin_addr {
+        let (admin, _) = node.serve_admin(addr).await?;
+        tracing::info!(node_id, %admin, "serving contract admin");
+    }
     let (market_data, _) = node.serve_market_data(config.market_data_addr).await?;
     tracing::info!(node_id, %raft, %orders, %market_data, "serving");
     let formed = async {

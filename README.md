@@ -20,6 +20,7 @@ data_dir = "/data/match"
 raft_addr = "0.0.0.0:7000"
 order_addr = "0.0.0.0:7001"
 market_data_addr = "0.0.0.0:7002"
+admin_addr = "0.0.0.0:7003"
 nodes = [
   { id = 1, addr = "match-1:7000" },
   { id = 2, addr = "match-2:7000" },
@@ -44,13 +45,25 @@ snapshot_learners = [4]
 
 The voters form the cluster by themselves once all are up, and recover by themselves after a restart. Without `[s3]` there is no snapshot backup and the WAL keeps growing. A group can also have `market_data_learners`. The voters of a group cannot be changed through the config yet.
 
-Contracts are not in the config. After startup, [list them](./DESIGN.md#listing-and-delisting) and [place orders](./DESIGN.md#order-entry) through `order_addr` of any node:
+The listing service [manages contracts](./DESIGN.md#listing-and-delisting) through `admin_addr`. Restrict this port to the listing service. Omit the setting to disable the listener. This example opens trading in three days and ends it seven days later.
+
+```rust
+let mut admin = ContractAdminClient::connect("http://match-1:7003").await?;
+let day = 86_400_000_000_000u64;
+let open_at_ns = match_raft::unix_ns() + 3 * day;
+let close_at_ns = Some(open_at_ns + 7 * day);
+let rules = ContractRules { open_at_ns, close_at_ns, ..Default::default() };
+admin.list_contract(ListContractRequest {
+    contract_id: 7,
+    rules: Some(rules.encode()),
+    expected_revision: 0,
+}).await?;
+```
+
+Once trading opens, the gateway [submits orders](./DESIGN.md#order-entry) through `order_addr`.
 
 ```rust
 let mut client = OrderEntryClient::connect("http://match-1:7001").await?;
-let rules = Some(ContractRules::default().encode());
-client.list_contract(ListContractRequest { contract_id: 7, rules }).await?;
-
 let request = OrderRequest { request_id: 1, contract_id: 7, command: command.encode() };
 let mut replies = client.submit(futures::stream::iter([request])).await?.into_inner();
 let reply = replies.message().await?;

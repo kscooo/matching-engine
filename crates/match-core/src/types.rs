@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,7 @@ pub enum RejectReason {
     MakerLimitExceeded,
     OpenOrderLimitExceeded,
     ContractDelisted,
+    ContractNotOpen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +79,8 @@ pub struct ContractRules {
     pub max_fok_makers: u32,
     pub max_open_orders_per_user: u32,
     pub max_open_orders_by_user: BTreeMap<UserId, u32>,
+    pub open_at_ns: u64,
+    pub close_at_ns: Option<u64>,
 }
 
 impl Default for ContractRules {
@@ -92,6 +96,8 @@ impl Default for ContractRules {
             max_fok_makers: 1_000,
             max_open_orders_per_user: 500,
             max_open_orders_by_user: BTreeMap::new(),
+            open_at_ns: 0,
+            close_at_ns: None,
         }
     }
 }
@@ -107,6 +113,11 @@ impl ContractRules {
             && self.max_fok_makers > 0
             && self.max_open_orders_per_user > 0
             && self.max_open_orders_by_user.values().all(|&max| max > 0)
+            && !self.window().is_empty()
+    }
+
+    pub fn window(&self) -> Range<u64> {
+        self.open_at_ns..self.close_at_ns.unwrap_or(u64::MAX)
     }
 
     pub(crate) fn max_open_orders(&self, user: UserId) -> u32 {

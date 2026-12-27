@@ -9,7 +9,7 @@ use tokio::process::{Child, Command};
 use tonic::transport::Endpoint;
 
 use super::kafka::consume;
-use super::listing::{delist, list};
+use super::listing::{Admin, delist, list};
 use super::orders::{Client, Desk, keep_trading, ran_once};
 use super::*;
 
@@ -17,7 +17,7 @@ const TOPIC: &str = "events";
 
 struct Servers {
     dir: TempDir,
-    ports: Vec<[u16; 3]>,
+    ports: Vec<[u16; 4]>,
     brokers: String,
     s3: u16,
     running: BTreeMap<usize, Child>,
@@ -25,7 +25,7 @@ struct Servers {
 
 impl Servers {
     fn config(&self, id: usize) -> String {
-        let [raft, orders, market_data] = self.ports[id - 1];
+        let [raft, orders, market_data, admin] = self.ports[id - 1];
         let nodes = (1..).zip(&self.ports);
         let nodes =
             nodes.map(|(id, [raft, ..])| format!("{{ id = {id}, addr = \"localhost:{raft}\" }}"));
@@ -34,6 +34,7 @@ impl Servers {
 data_dir = "{}"
 raft_addr = "127.0.0.1:{raft}"
 order_addr = "127.0.0.1:{orders}"
+admin_addr = "127.0.0.1:{admin}"
 market_data_addr = "127.0.0.1:{market_data}"
 nodes = [{}]
 
@@ -107,7 +108,7 @@ async fn killed_servers_come_back() {
     let mut free = (first..).filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
     let mut servers = Servers {
         dir: tempdir().unwrap(),
-        ports: vec![[0; 3]; 5],
+        ports: vec![[0; 4]; 5],
         brokers: broker.bootstrap_servers(),
         s3: endpoint.port,
         running: BTreeMap::new(),
@@ -131,9 +132,17 @@ async fn killed_servers_come_back() {
         sleep(Duration::from_millis(200)).await;
     }
     let client = servers.dial(4).await;
+    let admin = Admin::connect(format!("http://127.0.0.1:{}", servers.ports[3][3]))
+        .await
+        .unwrap();
+    let orders = Admin::connect(format!("http://127.0.0.1:{}", servers.ports[3][1]))
+        .await
+        .unwrap();
+    let refused = list(&orders, 1, Default::default()).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unimplemented);
     let mut desk = Desk::open(&client).await;
     for contract in [1, 2] {
-        wait_until!(list(&client, contract, Default::default()).await.is_ok());
+        wait_until!(list(&admin, contract, Default::default()).await.is_ok());
         wait_until!(desk.ask(contract, cancel(1, 1)).await.is_ok());
     }
 
@@ -156,8 +165,8 @@ async fn killed_servers_come_back() {
     assert!(matches!(desk.ask(2, order(1, Ask)).await, Ok((None, ..))));
     let mut ends = [0; 2];
     for (contract, end) in (1..).zip(&mut ends) {
-        wait_until!(delist(&client, contract).await.is_ok());
-        *end = delist(&client, contract).await.unwrap().last_seq as usize;
+        wait_until!(delist(&admin, contract).await.is_ok());
+        *end = delist(&admin, contract).await.unwrap().last_seq as usize;
     }
     let mut events = [vec![], vec![]];
     wait_until!({

@@ -12,7 +12,7 @@ use crate::config::{GroupId, Snapshot, SnapshotMeta};
 use crate::invalid;
 use crate::relay::DownstreamBatch;
 
-const MAGIC: &[u8] = b"MATCH-SNAPSHOT-7\n";
+const MAGIC: &[u8] = b"MATCH-SNAPSHOT-8\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Header {

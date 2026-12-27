@@ -62,6 +62,7 @@ mod orders;
 mod partial_commit;
 mod relay;
 mod s3;
+mod schedule;
 mod server;
 mod snapshot;
 mod transport;
@@ -613,7 +614,12 @@ async fn bootstrap(nodes: &[MultiRaftNode], group_id: u32, contracts: &Rules) {
     let leader = all[leader as usize - 1];
     for (&contract_id, rules) in contracts {
         let rules = rules.clone();
-        let listed = leader.write(RaftPayload::List { contract_id, rules });
+        let listed = leader.write(RaftPayload::List {
+            contract_id,
+            rules,
+            expected_revision: 0,
+            timestamp_ns: unix_ns(),
+        });
         assert_eq!(listed.await.len(), 1);
     }
     for g in all {

@@ -3,12 +3,9 @@ syntax = "proto3";
 package exchange.v1;
 
 import "events.proto";
-import "market_data.proto";
 
 service OrderEntry {
   rpc Submit(stream OrderRequest) returns (stream OrderReply);
-  rpc ListContract(ListContractRequest) returns (ContractReply);
-  rpc DelistContract(ContractRequest) returns (ContractReply);
 }
 
 message OrderRequest {
@@ -67,30 +64,6 @@ message Executed {
   uint64 last_seq = 2;
   uint32 trades = 3;
   RejectReason reject_reason = 4;
-}
-
-message ListContractRequest {
-  uint32 contract_id = 1;
-  ContractRules rules = 2;
-}
-
-message ContractReply {
-  uint32 group_id = 1;
-  uint64 log_index = 2;
-  uint64 last_seq = 3;
-}
-
-message ContractRules {
-  sint64 tick_size = 1;
-  uint64 qty_step = 2;
-  uint64 min_qty = 3;
-  uint64 max_limit_qty = 4;
-  uint64 max_market_qty = 5;
-  Uint128 min_notional = 6;
-  uint32 max_slippage_bps = 7;
-  uint32 max_fok_makers = 8;
-  uint32 max_open_orders_per_user = 9;
-  map<uint64, uint32> max_open_orders_by_user = 10;
 }
 
 enum TimeInForce {

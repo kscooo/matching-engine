@@ -176,7 +176,7 @@ macro_rules! oneofs {
     )+};
 }
 
-same!(u32, u64, i64, Option<i64>, BTreeMap<u64, u32>);
+same!(u32, u64, i64, Option<i64>, Option<u64>, BTreeMap<u64, u32>);
 
 enums! {
     Side { Bid, Ask }
@@ -188,6 +188,7 @@ enums! {
         InvalidPrice, InvalidQty, DuplicateOrderId, OrderNotFound, Unauthorized,
         PostOnlyWouldCross, FokInsufficientLiquidity, NoCounterpartyLiquidity, InvalidSlippage,
         NotionalTooSmall, StaleOrder, MakerLimitExceeded, OpenOrderLimitExceeded, ContractDelisted,
+        ContractNotOpen,
     }
 }
 
@@ -200,6 +201,7 @@ structs! {
     ContractRules: ContractRules {
         tick_size, qty_step, min_qty, max_limit_qty, max_market_qty, min_notional,
         max_slippage_bps, max_fok_makers, max_open_orders_per_user, max_open_orders_by_user,
+        open_at_ns, close_at_ns,
     }
 }
 

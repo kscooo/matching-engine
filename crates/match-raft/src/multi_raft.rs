@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use match_api::proto::contract_admin_server::ContractAdminServer;
 use match_api::proto::order_entry_server::OrderEntryServer;
 use match_core::ContractId;
 use openraft::async_runtime::WatchReceiver;
@@ -20,6 +21,7 @@ use crate::config::{
     Directory, GroupId, LogId, MatchRaft, NodeId, NodeRole, ServedGroup, cluster_id,
     new_cluster_node,
 };
+use crate::contract_admin::ContractAdminService;
 use crate::market_data::market_data_service;
 use crate::metrics::{GroupMetrics, GroupObserver};
 use crate::network::{
@@ -195,7 +197,9 @@ impl MultiRaftNode {
 
     pub async fn serve(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
         let orders = self.order_entry(false);
-        let services = raft_service(self.directory.clone()).add_service(orders);
+        let services = raft_service(self.directory.clone())
+            .add_service(orders)
+            .add_service(self.contract_admin(false));
         Ok(spawn_grpc_server(bind_addr, "Raft", services).await?)
     }
 
@@ -209,6 +213,18 @@ impl MultiRaftNode {
 
     fn order_entry(&self, forwards: bool) -> OrderEntryServer<OrderEntryService> {
         OrderEntryServer::new(OrderEntryService {
+            directory: self.directory.clone(),
+            router: forwards.then(|| self.router.clone()),
+        })
+    }
+
+    pub async fn serve_admin(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
+        let service = Routes::new(self.contract_admin(true));
+        Ok(spawn_grpc_server(bind_addr, "contract admin", service).await?)
+    }
+
+    fn contract_admin(&self, forwards: bool) -> ContractAdminServer<ContractAdminService> {
+        ContractAdminServer::new(ContractAdminService {
             directory: self.directory.clone(),
             router: forwards.then(|| self.router.clone()),
         })
@@ -282,6 +298,9 @@ impl MultiRaftNode {
             tasks.push(tokio::spawn(run));
         }
         raft.run();
+        if role == NodeRole::Voter {
+            tasks.push(tokio::spawn(sm.clone().delist_on_time(raft.clone())));
+        }
         if let Some(s3) = opts.s3_snapshots {
             let sm = sm.clone();
             tasks.push(match role {

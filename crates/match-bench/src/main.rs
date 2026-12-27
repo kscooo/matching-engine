@@ -10,6 +10,7 @@ use futures::FutureExt;
 use futures::future::ready;
 use match_api::Wire;
 use match_api::proto::ListContractRequest;
+use match_api::proto::contract_admin_client::ContractAdminClient;
 use match_api::proto::order_entry_client::OrderEntryClient;
 use match_core::ContractRules;
 use match_raft::{
@@ -118,13 +119,16 @@ async fn main() -> Result<()> {
         let node = &nodes[(leader + usize::from(args.entry == Entry::Follower)) % 3];
         let (addr, _) = node.serve_orders("127.0.0.1:0".parse()?).await?;
         let mut client = OrderEntryClient::connect(format!("http://{addr}")).await?;
+        let (admin_addr, _) = node.serve_admin("127.0.0.1:0".parse()?).await?;
+        let mut admin = ContractAdminClient::connect(format!("http://{admin_addr}")).await?;
         let leader = &nodes[leader].groups[&group];
         for contract_id in contracts(group) {
             let request = ListContractRequest {
                 contract_id,
                 rules: Some(ContractRules::default().encode()),
+                ..Default::default()
             };
-            client.list_contract(request).await?;
+            admin.list_contract(request).await?;
             let replica = &node.groups[&group].state_machine;
             while replica.rules(contract_id).is_none() {
                 sleep(Duration::from_millis(1)).await;
