@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
@@ -35,6 +35,11 @@ pub enum RaftPayload {
         contract_id: ContractId,
         timestamp_ns: u64,
         scheduled: bool,
+    },
+    ActivateVersion {
+        expected_index: u64,
+        membership: LogId,
+        target: crate::Versions,
     },
 }
 
@@ -76,9 +81,11 @@ pub enum NodeRole {
     MarketDataLearner,
 }
 
-#[derive(Clone)]
 pub(crate) struct ServedGroup {
     pub raft: MatchRaft,
+    pub sm: MatchStateMachine,
+    pub required_members: BTreeSet<NodeId>,
+    pub upgrade_lock: tokio::sync::Mutex<()>,
     pub batcher: CommandBatcher,
     pub identity: (NodeId, NodeRole),
     pub contract_range: RangeInclusive<ContractId>,
@@ -95,7 +102,7 @@ pub(crate) type Contracts = Arc<RwLock<HashMap<ContractId, ServedContract>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Directory {
-    pub groups: Arc<RwLock<BTreeMap<GroupId, ServedGroup>>>,
+    pub groups: Arc<RwLock<BTreeMap<GroupId, Arc<ServedGroup>>>>,
     pub contracts: Contracts,
 }
 

@@ -302,6 +302,7 @@ async fn random_faults_never_change_what_was_matched() {
     last.settle(&nodes).await;
 
     let mut digest = Sha256::new();
+    digest.update(bincode::serialize(&match_raft::Activation::default()).unwrap());
     let mut executed = HashMap::new();
     let (mut trades, mut amends) = (0, 0);
     for contract in [1, 2] {

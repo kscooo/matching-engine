@@ -7,7 +7,7 @@ use tokio::sync::{Notify, oneshot};
 
 use super::*;
 
-const MAGIC_BYTES: usize = 17;
+const MAGIC_BYTES: usize = b"MATCH-SNAPSHOT\n".len();
 const TICK_SIZE: usize = 12;
 
 fn commands<const N: usize>() -> [MatchCommand; N] {
@@ -401,12 +401,16 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
         b.truncate(at);
         b.extend(zstd::encode_all(&body[..], 1).unwrap());
     };
-    let watermark = MAGIC_BYTES + 4;
+    let group_offset = MAGIC_BYTES + 3 * 4 + 8;
+    let watermark = group_offset + 4;
     type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
-    let cases: [(&str, Damage<'_>); 10] = [
-        ("unsupported snapshot format", &|b| b[MAGIC_BYTES - 2] += 1),
+    let cases: [(&str, Damage<'_>); 13] = [
+        ("unsupported snapshot format", &|b| b[0] ^= 1),
+        ("unsupported snapshot format", &|b| b[MAGIC_BYTES] = 255),
+        ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 12] = 1),
+        ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 4] = 2),
         ("unsupported snapshot format", &|b| b.truncate(8)),
-        ("wrong snapshot group", &|b| b[MAGIC_BYTES] ^= 1),
+        ("wrong snapshot group", &|b| b[group_offset] ^= 1),
         ("invalid recovery snapshot", &|b| b[watermark + 7] ^= 1),
         ("invalid recovery snapshot", &|b| {
             b[watermark..watermark + 8].copy_from_slice(&end.to_le_bytes())

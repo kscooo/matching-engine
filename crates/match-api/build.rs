@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "market_data.proto",
         "order_entry.proto",
         "contract_admin.proto",
+        "upgrade.proto",
     ];
     tonic_prost_build::configure()
         .btree_map(".")

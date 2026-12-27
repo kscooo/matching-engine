@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use match_api::proto::contract_admin_server::ContractAdminServer;
 use match_api::proto::order_entry_server::OrderEntryServer;
+use match_api::proto::upgrade_admin_server::UpgradeAdminServer;
 use match_core::ContractId;
 use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, SnapshotPolicy};
@@ -32,6 +33,8 @@ use crate::relay::{DownstreamSink, Outbox, RelayConfig, relay};
 use crate::state_machine::MatchStateMachine;
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
+use crate::upgrade::UpgradeService;
+use crate::version::{Codecs, VersionReport, Versions};
 
 const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -113,6 +116,8 @@ pub struct GroupOptions {
     pub relay_config: RelayConfig,
     pub batcher_config: BatcherConfig,
     pub subscriber_backlog: usize,
+    pub supported_versions: Versions,
+    pub required_members: BTreeSet<NodeId>,
 }
 
 impl GroupOptions {
@@ -129,6 +134,8 @@ impl GroupOptions {
             relay_config: RelayConfig::default(),
             batcher_config: BatcherConfig::default(),
             subscriber_backlog: 65_536,
+            supported_versions: Versions::LATEST,
+            required_members: BTreeSet::new(),
         }
     }
 
@@ -199,7 +206,8 @@ impl MultiRaftNode {
         let orders = self.order_entry(false);
         let services = raft_service(self.directory.clone())
             .add_service(orders)
-            .add_service(self.contract_admin(false));
+            .add_service(self.contract_admin(false))
+            .add_service(self.upgrade_admin(false));
         Ok(spawn_grpc_server(bind_addr, "Raft", services).await?)
     }
 
@@ -221,6 +229,22 @@ impl MultiRaftNode {
     pub async fn serve_admin(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
         let service = Routes::new(self.contract_admin(true));
         Ok(spawn_grpc_server(bind_addr, "contract admin", service).await?)
+    }
+
+    pub async fn serve_upgrade(
+        &self,
+        bind_addr: SocketAddr,
+    ) -> Result<(SocketAddr, JoinHandle<()>)> {
+        let service = Routes::new(self.upgrade_admin(true));
+        Ok(spawn_grpc_server(bind_addr, "upgrade admin", service).await?)
+    }
+
+    fn upgrade_admin(&self, forwards: bool) -> UpgradeAdminServer<UpgradeService> {
+        UpgradeAdminServer::new(UpgradeService {
+            directory: self.directory.clone(),
+            router: self.router.clone(),
+            forwards,
+        })
     }
 
     fn contract_admin(&self, forwards: bool) -> ContractAdminServer<ContractAdminService> {
@@ -246,7 +270,8 @@ impl MultiRaftNode {
         let (node_id, group_id, role) = (self.node_id, opts.group_id, opts.role);
         {
             let groups = self.directory.groups.read();
-            let range = |(&id, group): (&GroupId, &ServedGroup)| (id, group.contract_range.clone());
+            let range =
+                |(&id, group): (&GroupId, &Arc<ServedGroup>)| (id, group.contract_range.clone());
             let added = (group_id, opts.contract_range.clone());
             check_groups(groups.iter().map(range).chain([added]))?;
         }
@@ -265,13 +290,14 @@ impl MultiRaftNode {
         let name = format!("node-{node_id}-market-{group_id}");
         let dir = opts.root_dir.join(name);
         let identity = (
-            b"MATCH-WAL-4",
+            b"MATCH-WAL\n",
             node_id,
             group_id,
             role,
             &opts.contract_range,
         );
-        let mut log = LogStore::open(&dir, &identity, metrics.clone())?;
+        let codecs = Arc::new(Codecs::new(opts.supported_versions)?);
+        let mut log = LogStore::open(&dir, &identity, metrics.clone(), codecs.clone())?;
         let (outbox, relay_rx) = Outbox::new(opts.relay_config, observer.clone());
         let sm = MatchStateMachine::new(
             observer.clone(),
@@ -280,6 +306,7 @@ impl MultiRaftNode {
             self.directory.contracts.clone(),
             downstream.is_some().then(|| outbox.clone()),
             opts.subscriber_backlog,
+            codecs,
         );
         sm.load(&mut log, opts.s3_snapshots.as_ref()).await?;
         let network = GroupNetwork::new(self.router.clone(), observer);
@@ -319,9 +346,15 @@ impl MultiRaftNode {
             raft: raft.clone(),
             batcher: batcher.clone(),
             identity: (node_id, role),
+            sm: sm.clone(),
+            required_members: opts.required_members,
+            upgrade_lock: Default::default(),
             contract_range: opts.contract_range,
         };
-        self.directory.groups.write().insert(group_id, served);
+        self.directory
+            .groups
+            .write()
+            .insert(group_id, Arc::new(served));
         let handle = ContractGroupHandle {
             node_id,
             group_id,
@@ -393,11 +426,26 @@ impl MultiRaftNode {
 
     pub async fn add_learners(&self, group_id: GroupId, learners: BTreeSet<NodeId>) -> Result<()> {
         let g = self.local_group(group_id)?;
+        let group = self.directory.groups.read()[&group_id].clone();
+        let _guard = group.upgrade_lock.lock().await;
         let membership = g.raft.metrics().borrow_watched().membership_config.clone();
         let cluster = cluster_id(membership.membership()).context("group has no cluster yet")?;
         for id in learners {
             if membership.get_node(&id).is_none() {
                 self.check_peer(g, id, false).await?;
+                let peer: VersionReport = self
+                    .router
+                    .call(
+                        id,
+                        Lane::Replication,
+                        group_id,
+                        Rpc::Versions,
+                        PEER_INFO_TIMEOUT,
+                    )
+                    .await?;
+                ensure!(peer.node_id == id, "wrong learner at node {id}");
+                peer.supported
+                    .check(g.state_machine.activation().versions)?;
                 let node = BasicNode::new(&cluster);
                 g.raft.add_learner(id, node, true).await?;
             }

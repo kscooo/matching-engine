@@ -69,6 +69,22 @@ let mut replies = client.submit(futures::stream::iter([request])).await?.into_in
 let reply = replies.message().await?;
 ```
 
+## Rolling upgrades
+
+**This release starts a new V1 baseline.** Use an empty data directory and a new S3 prefix for the first deployment. Snapshots, WALs and nodes from the previous demo are incompatible.
+
+Set `upgrade_addr = "127.0.0.1:7004"` at the top level of the TOML file to enable the separate [UpgradeAdmin](./crates/match-api/proto/upgrade.proto) listener. It is disabled by default. Restrict it to operators and keep the Raft port private to the cluster. The example upgrades all three versions in group 1 from V1 to V2. Run the second command only after checking that every member is ready and supports the target.
+
+```bash
+grpcurl -plaintext -import-path crates/match-api/proto -proto upgrade.proto \
+  -d '{"groupId":1}' 127.0.0.1:7004 exchange.v1.UpgradeAdmin/GetVersion
+grpcurl -plaintext -import-path crates/match-api/proto -proto upgrade.proto \
+  -d '{"groupId":1,"expectedActivationIndex":"0","target":{"engine":2,"log":2,"snapshot":2}}' \
+  127.0.0.1:7004 exchange.v1.UpgradeAdmin/ActivateVersion
+```
+
+Activate each group separately. For subsequent changes, copy `current.activationIndex` into `expectedActivationIndex`. It starts at zero. Replacing binaries leaves the matching rules unchanged. Recovery may still require old snapshots and logs after activation. See [Upgrades and replay](./DESIGN.md#upgrades-and-replay).
+
 ## Tests and benchmarks
 
 `cargo test --locked -p match-bench` runs all tests with built-in S3 and Kafka mocks and needs nothing external. The power-loss and failed-disk tests run on Linux only: they take over `fsync` in the test process, record the synced length of every file and cut off the rest when the power fails. Further checks are below. `TMPDIR` must be on a real disk:

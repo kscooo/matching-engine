@@ -68,6 +68,7 @@ mod schedule;
 mod server;
 mod snapshot;
 mod transport;
+mod upgrade;
 
 fn place(order_id: u64, side: Side, price: i64, qty: u64, tif: TimeInForce) -> MatchCommand {
     PlaceLimit {

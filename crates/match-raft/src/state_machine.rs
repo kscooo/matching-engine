@@ -33,6 +33,7 @@ use crate::relay::{DownstreamBatch, Outbox};
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 use crate::storage::snapshot::{self, Header, State, index_of};
+use crate::version::{Activation, Codecs, VersionReport};
 use crate::{invalid, unix_ns};
 
 const RETRY: Duration = Duration::from_millis(100);
@@ -42,6 +43,7 @@ type Metrics = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
 
 #[derive(Default)]
 struct Inner {
+    activation: Activation,
     last_applied: Option<LogId>,
     membership: StoredMembership,
     leader_term: Option<u64>,
@@ -72,6 +74,7 @@ pub struct MatchStateMachine {
     snapshot_lock: Arc<tokio::sync::Mutex<()>>,
     current: watch::Sender<Option<Snapshot>>,
     inner: Arc<Mutex<Inner>>,
+    codecs: Arc<Codecs>,
 }
 
 impl MatchStateMachine {
@@ -82,6 +85,7 @@ impl MatchStateMachine {
         contracts: Contracts,
         outbox: Option<Arc<Outbox>>,
         subscriber_backlog: usize,
+        codecs: Arc<Codecs>,
     ) -> Self {
         Self {
             observer,
@@ -90,6 +94,7 @@ impl MatchStateMachine {
             contracts,
             outbox,
             subscriber_backlog,
+            codecs,
             snapshot_lock: Default::default(),
             current: watch::channel(None).0,
             inner: Default::default(),
@@ -102,7 +107,8 @@ impl MatchStateMachine {
         s3: Option<&S3Snapshots>,
     ) -> anyhow::Result<()> {
         let path = self.snapshot_path.clone();
-        let local = spawn_blocking(move || snapshot::load(&path)).await?;
+        let supported = self.codecs.supported;
+        let local = spawn_blocking(move || snapshot::load(&path, supported)).await?;
         let purged = log.get_log_state().await?.last_purged_log_id;
         let current = match (local, purged, s3) {
             (Ok(Some(local)), Some(id), _) if index_of(&local) >= id.index => Some(local),
@@ -180,9 +186,26 @@ impl MatchStateMachine {
         self.observer.group_id
     }
 
+    pub fn activation(&self) -> Activation {
+        self.inner.lock().activation
+    }
+
+    pub(crate) fn version_report(&self) -> VersionReport {
+        let inner = self.inner.lock();
+        VersionReport {
+            node_id: self.observer.node_id,
+            supported: self.codecs.supported,
+            active: inner.activation,
+            membership: *inner.membership.log_id(),
+            cluster: cluster_id(inner.membership.membership()),
+        }
+    }
+
     pub fn state_hash(&self) -> [u8; 32] {
         let mut digest = Sha256::new();
-        for book in self.inner.lock().books.values() {
+        let inner = self.inner.lock();
+        digest.update(bincode::serialize(&inner.activation).expect("serializable activation"));
+        for book in inner.books.values() {
             let state = bincode::serialize(&(book.snapshot(), book.depth()));
             digest.update(state.expect("serializable book"));
         }
@@ -306,6 +329,22 @@ impl MatchStateMachine {
                 }
                 inner.membership = StoredMembership::new(Some(log_id), membership);
             }
+            EntryPayload::Normal(RaftPayload::ActivateVersion {
+                expected_index,
+                membership,
+                target,
+            }) => {
+                if inner.membership.log_id() == &Some(membership)
+                    && inner.activation.index == expected_index
+                    && inner.activation.versions.can_upgrade_to(target)
+                {
+                    self.codecs.activate(target)?;
+                    inner.activation = Activation {
+                        versions: target,
+                        index,
+                    };
+                }
+            }
             EntryPayload::Normal(RaftPayload::AdvanceWatermark {
                 confirmed_log_index,
             }) => {
@@ -336,7 +375,13 @@ impl MatchStateMachine {
                 rules,
                 expected_revision,
                 timestamp_ns,
-            }) if rules.valid() => {
+            }) if rules.valid()
+                && (inner.activation.versions.engine == 1
+                    || inner
+                        .books
+                        .get(&contract_id)
+                        .map_or(expected_revision == 0, |b| !b.state.delisted)) =>
+            {
                 let book = inner.books.entry(contract_id);
                 let book = book.or_insert_with(|| OrderBook::new(contract_id, rules.clone()));
                 let state = &mut book.state;
@@ -374,6 +419,7 @@ impl MatchStateMachine {
         let start_ns = monotonic_ns();
         let inner = self.inner.lock();
         let header = Header {
+            activation: inner.activation,
             group_id: self.group_id(),
             confirmed_watermark: inner.confirmed_watermark,
             meta: SnapshotMeta {
@@ -396,7 +442,8 @@ impl MatchStateMachine {
         if header.group_id != self.group_id() {
             return Err(invalid("wrong snapshot group"));
         }
-        let state = snapshot::decode(state)?;
+        self.codecs.supported.check(header.activation.versions)?;
+        let state = snapshot::decode(header.activation.versions.snapshot, state)?;
         let voter = (header.meta.last_membership.voter_ids()).any(|id| id == self.observer.node_id);
         let last = header.meta.last_log_id.map_or(0, |id| id.index);
         let next = |b: &BookSnapshot| (b.state.contract_id, b.state.next_seq);
@@ -525,7 +572,8 @@ impl MatchStateMachine {
         let _guard = self.snapshot_lock.lock().await;
         let consistent = {
             let inner = self.inner.lock();
-            header.group_id == self.group_id()
+            header.activation == inner.activation
+                && header.group_id == self.group_id()
                 && header.meta.last_membership == inner.membership
                 && header.confirmed_watermark <= inner.confirmed_watermark
         };
@@ -614,6 +662,9 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
         {
             let inner = self.inner.lock();
             if header.meta != *meta
+                || !header
+                    .activation
+                    .follows(inner.activation, inner.last_applied)
                 || header.confirmed_watermark < inner.confirmed_watermark
                 || meta.last_log_id < inner.last_applied
             {
@@ -627,6 +678,8 @@ impl RaftStateMachine<TypeConfig> for MatchStateMachine {
             self.current.send_replace(Some(Snapshot { meta, snapshot }));
         }
         let mut inner = self.inner.lock();
+        self.codecs.activate(header.activation.versions)?;
+        inner.activation = header.activation;
         inner.last_applied = meta.last_log_id;
         inner.membership = header.meta.last_membership;
         inner.leader_term = None;

@@ -8,6 +8,8 @@ pub mod network;
 mod order_entry;
 mod relay;
 mod state_machine;
+mod upgrade;
+mod version;
 mod storage {
     pub(crate) mod log;
     pub(crate) mod s3;
@@ -26,6 +28,7 @@ pub use network::GrpcRouter;
 pub use relay::{DeliveryFuture, DownstreamSink, RelayConfig, Session};
 pub use state_machine::MatchStateMachine;
 pub use storage::s3::S3Snapshots;
+pub use version::{Activation, Versions};
 
 pub fn unix_ns() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);

@@ -16,7 +16,7 @@ flowchart LR
     M -->|market data over gRPC| U["Internal market makers"]
 ```
 
-- **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. Matching therefore never reads the local clock, uses floating point, iterates over a hash map or depends on local configuration, and all nodes must run the same version.
+- **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. Matching therefore never reads the local clock, uses floating point, iterates over a hash map or depends on local configuration. Replicas must use the same matching rules at the same log index.
 - **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space.
 - **Learners**　The Snapshot Learner builds snapshots, the Market Data Learner pushes market data. They do not vote and cannot become voters. They can share machines with voters, so three machines are enough.
 - **Gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine enforces trading windows, matches orders and delivers events.
@@ -81,6 +81,27 @@ Book changes stay out of the MQ. Every node except the leader provides them over
 The project is at an early stage and uses gRPC to get features and recovery right first. On one machine an order takes about 1.4 ms from submit to reply. The WAL sync takes about 0.8 ms of that and a one-way gRPC message only about 15 µs, so the disk path comes first, then the transport. Processes on one machine will then use shared memory, which bypasses the kernel. Traffic between machines will use UDP, with retransmission and flow control in user space. Pinned threads will poll for messages, which avoids thread wake-ups. Aeron is a ready-made implementation of this approach.
 
 ## 2. Storage and recovery
+
+### Upgrades and replay
+
+Each Raft group starts at V1 with activation index zero. It tracks matching semantics (`engine`), the WAL payload format (`log`) and the snapshot body format (`snapshot`) separately. Submit all three targets together. Each can stay at its current value or advance by one. A rule change can advance `engine` alone.
+
+1. Upgrade snapshot and market data learners first, then followers one at a time. Transfer leadership and upgrade the former leader. All replicas keep the active semantics throughout the rollout. To rehearse with a V1 node, set `supported_versions = { engine = 1, log = 1, snapshot = 1 }` at the top level of its TOML file. The default is the binary's maximum. Configuration can only lower that limit.
+2. A node hosting the group forwards [GetVersion and ActivateVersion](./crates/match-api/proto/upgrade.proto) to its leader. The leader uses ReadIndex to establish the current version, then checks all configured and actual members, including learners. A member is `ready` when it responds with the same cluster ID, membership log ID and activation as the leader. Activation also requires support for the target on every node. Joint membership, missing members and insufficient capabilities block the change.
+3. The leader replicates the expected activation index, membership log ID and target. Each replica checks the first two again at apply time and ignores stale proposals. A successful reply returns the activation index. The next command uses the new rules. A retry for the same target returns the original index. After a timeout or election, query the group before retrying. Downgrades are rejected.
+4. With a snapshot at index 100 and activation at 120, restore the snapshot, replay 101 through 119 under the old rules, switch at 120 and process 121 onward under the new rules. Activation can finish before a new snapshot exists. Purge covered logs only after persisting the snapshot. Resync from a healthy replica if required recovery data is missing.
+
+| Dimension | V1 | V2 |
+|---|---|---|
+| Matching | Initial rescheduling behavior | Rescheduling cannot create a missing contract or modify a delisted one |
+| WAL payload | MessagePack | bincode with variable-width integers |
+| Snapshot body | bincode with fixed-width integers | bincode with variable-width integers |
+
+The fixed snapshot marker is `MATCH-SNAPSHOT\n`. The stable header stores the three versions, activation index, group ID, watermark and Raft metadata. SHA-256 covers the header and Zstd-compressed body. The learner freezes the activation and books together. Installing the snapshot restores the versions for subsequent replay.
+
+`raft-log` still manages the WAL. Each entry payload starts with a little-endian 32-bit format number. A replica switches its local writer when it applies the activation. Already queued or replicated entries can retain the old encoding. Decode each record using its own tag. Only a committed activation changes the matching rules. Replicas can therefore use different encodings on disk.
+
+After activation, every binary must support the active versions. Keep older readers and matching semantics as long as offline replicas, S3 backups or retained WALs can still need them. Future commands must also preserve wire compatibility during mixed deployments. This baseline starts at V1 and provides no migration from the previous demo.
 
 ### Snapshots
 

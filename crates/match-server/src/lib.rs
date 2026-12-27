@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use futures::future::{join_all, pending};
 use match_raft::{
     DownstreamSink, GroupId, GroupOptions, GrpcRouter, MultiRaftNode, NodeId, NodeRole,
-    RelayConfig, S3Snapshots, check_groups,
+    RelayConfig, S3Snapshots, Versions, check_groups,
 };
 use serde::Deserialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -28,6 +28,8 @@ pub struct Config {
     pub raft_addr: SocketAddr,
     pub order_addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
+    pub upgrade_addr: Option<SocketAddr>,
+    pub supported_versions: Option<Versions>,
     pub market_data_addr: SocketAddr,
     pub kafka: Kafka,
     pub s3: Option<S3>,
@@ -65,6 +67,15 @@ impl Group {
     fn range(&self) -> RangeInclusive<u32> {
         let [first, last] = self.contract_range;
         first..=last
+    }
+
+    fn members(&self) -> BTreeSet<NodeId> {
+        self.voters
+            .iter()
+            .chain(&self.snapshot_learners)
+            .chain(&self.market_data_learners)
+            .copied()
+            .collect()
     }
 
     fn role(&self, node_id: NodeId) -> Option<NodeRole> {
@@ -134,6 +145,8 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
         let role = group.role(node_id).expect("hosted group");
         let mut opts = GroupOptions::new(group.id, role, &config.data_dir);
         opts.contract_range = group.range();
+        opts.supported_versions = config.supported_versions.unwrap_or(Versions::LATEST);
+        opts.required_members = group.members();
         opts.s3_snapshots = s3.clone();
         node.add_contract_group(opts, kafka.clone()).await?;
     }
@@ -142,6 +155,10 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
     if let Some(addr) = config.admin_addr {
         let (admin, _) = node.serve_admin(addr).await?;
         tracing::info!(node_id, %admin, "serving contract admin");
+    }
+    if let Some(addr) = config.upgrade_addr {
+        let (upgrade, _) = node.serve_upgrade(addr).await?;
+        tracing::info!(node_id, %upgrade, "serving upgrade admin");
     }
     let (market_data, _) = node.serve_market_data(config.market_data_addr).await?;
     tracing::info!(node_id, %raft, %orders, %market_data, "serving");

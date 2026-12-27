@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package exchange.v1;
+
+service UpgradeAdmin {
+  rpc GetVersion(GetVersionRequest) returns (GroupVersion);
+  rpc ActivateVersion(ActivateVersionRequest) returns (ActivationReply);
+}
+
+message Versions {
+  uint32 engine = 1;
+  uint32 log = 2;
+  uint32 snapshot = 3;
+}
+
+message GetVersionRequest {
+  uint32 group_id = 1;
+}
+
+message ActivateVersionRequest {
+  uint32 group_id = 1;
+  Versions target = 2;
+  uint64 expected_activation_index = 3;
+}
+
+message ActivationReply {
+  uint32 group_id = 1;
+  Versions active = 2;
+  uint64 activation_index = 3;
+}
+
+message MemberVersion {
+  uint64 node_id = 1;
+  bool voter = 2;
+  Versions supported = 3;
+  Versions active = 4;
+  uint64 activation_index = 5;
+  bool ready = 6;
+}
+
+message GroupVersion {
+  ActivationReply current = 1;
+  repeated MemberVersion members = 2;
+}
