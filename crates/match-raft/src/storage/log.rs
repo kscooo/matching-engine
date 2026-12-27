@@ -18,7 +18,7 @@ use raft_log::{Config, FlushMetrics, RaftLog};
 use rmp_serde::decode::Error as DecodeError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::{RwLock, RwLockWriteGuard, oneshot, watch};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, watch};
 
 use crate::Activation;
 use crate::config::{Entry, LogId, RaftPayload, TypeConfig, Vote, cluster_id};
@@ -109,11 +109,16 @@ impl LogStore {
         check_identity(dir, &identity)?;
         let mut config = Config::new(dir.join("wal").to_string_lossy());
         config.wal.flush_batch_wait = Some(Duration::ZERO);
-        for file in fs::read_dir(dir.join("wal"))? {
-            rewrite(&file?.path())?;
+        let mut log = RaftLog::<WalTypes>::open(Arc::new(config))?;
+        let chunks = log.stat();
+        let wal = &log.config().wal;
+        for chunk in chunks.closed_chunks.iter().chain([&chunks.open_chunk]) {
+            rewrite(Path::new(&wal.chunk_path(chunk.chunk_id)))?;
         }
+        wal.sync_dir()?;
+        flush(&mut log)?;
         Ok(Self {
-            log: Arc::new(RwLock::new(RaftLog::open(Arc::new(config))?)),
+            log: Arc::new(RwLock::new(log)),
             metrics,
             lifetime: watch::channel(()).0,
             version: Arc::new(AtomicU32::new(Activation::default().version)),
@@ -180,12 +185,13 @@ fn rewrite(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn persisted(mut log: RwLockWriteGuard<'_, RaftLog<WalTypes>>) -> io::Result<()> {
-    let (tx, rx) = oneshot::channel();
-    let done = Flushed::new(|result| drop(tx.send(result)));
-    log.flush(true, Some(done))?;
-    drop(log);
-    rx.await.map_err(io::Error::other)?
+fn flush(log: &mut RaftLog<WalTypes>) -> io::Result<()> {
+    log.flush(true, None)?;
+    log.wait_worker_idle()
+}
+
+async fn persisted(mut log: OwnedRwLockWriteGuard<RaftLog<WalTypes>>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || flush(&mut log)).await?
 }
 
 fn check_identity(dir: &Path, identity: &[u8]) -> io::Result<()> {
@@ -253,7 +259,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
-        let mut log = self.log.write().await;
+        let mut log = self.log.clone().write_owned().await;
         log.save_vote(MsgPack(*vote))?;
         persisted(log).await
     }
@@ -305,7 +311,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn purge(&mut self, id: LogId) -> io::Result<()> {
-        let mut log = self.log.write().await;
+        let mut log = self.log.clone().write_owned().await;
         if (log.log_state().purged()).is_none_or(|purged| purged.0.index < id.index) {
             log.purge(MsgPack(id))?;
             persisted(log).await?;

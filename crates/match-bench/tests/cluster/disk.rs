@@ -1,5 +1,6 @@
 use std::ffi::{CStr, c_int, c_long, c_void};
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -9,6 +10,7 @@ use super::*;
 
 const SYNCED: &CStr = c"user.synced";
 const FAILED: &CStr = c"user.failed";
+const PAUSE: &CStr = c"user.pause";
 const BROKEN: &str = "broken";
 const STUCK: &str = "stuck";
 
@@ -24,6 +26,13 @@ extern "C" fn fdatasync(fd: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 extern "C" fn pwrite64(fd: c_int, data: *const c_void, size: usize, at: i64) -> isize {
+    if mark(fd, PAUSE) == Some(1) {
+        set_mark(fd, PAUSE, 2);
+        let start = std::time::Instant::now();
+        while mark(fd, PAUSE) == Some(2) && start.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     let written = unsafe { libc::syscall(libc::SYS_pwrite64, fd, data, size, at) } as isize;
     if let Some(dirty) = mark(fd, FAILED)
         && at as u64 <= dirty
@@ -56,7 +65,9 @@ fn sync(fd: c_int, call: c_long) -> c_int {
     while path.with_file_name(STUCK).exists() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    if path.with_file_name(BROKEN).exists() {
+    if path.with_file_name(BROKEN).exists()
+        || path.ends_with("wal") && path.join("broken-directory").exists()
+    {
         set_mark(fd, FAILED, mark(fd, SYNCED).unwrap_or(0));
         unsafe { *libc::__errno_location() = libc::EIO };
         return -1;
@@ -116,6 +127,77 @@ async fn an_idle_learner_stops_when_its_purge_cannot_be_flushed() {
     File::create(net.file(2, "wal").join(BROKEN)).unwrap();
     group(&learner).trigger_snapshot().await;
     let stopped = timeout(WAIT, learner.failed()).await.unwrap();
+    assert!(matches!(stopped, (1, Fatal::StorageError(_))));
+    stop([learner, voter]).await;
+}
+
+fn incomplete_tail(net: &Net, id: u64) -> PathBuf {
+    let chunk = fs::read_dir(net.file(id, "wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "wal"))
+        .unwrap();
+    let mut file = File::options().append(true).open(&chunk).unwrap();
+    file.write_all(&fs::read(&chunk).unwrap()[..1]).unwrap();
+    file.sync_all().unwrap();
+    chunk
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_lock_owner_can_rewrite_a_recovered_wal() {
+    let (net, mq) = (Net::new(), Mq::new());
+    let [voter] = net.start([Voter], manual, |_| mq.clone()).await;
+    let index = group(&voter).send(order(1, Ask)).await;
+    group(&voter).confirm(index).await;
+    voter.shutdown().await;
+    let tail = File::open(incomplete_tail(&net, 1)).unwrap();
+    let fd = tail.as_raw_fd();
+    let valid = tail.metadata().unwrap().len() - 1;
+    set_mark(fd, PAUSE, 1);
+    let (opts, sink) = (net.opts(Voter), mq.clone());
+    let opening = tokio::spawn(open(1, opts, sink));
+    wait_until!(mark(fd, PAUSE) == Some(2));
+    let mut second = node(1);
+    let result = second
+        .add_contract_group(net.opts(Voter), Some(mq.clone()))
+        .await;
+    set_mark(fd, PAUSE, 0);
+    let error = result.err().expect("two instances opened the same WAL");
+    assert!(error.to_string().contains("already locked"), "{error}");
+    let live = opening.await.unwrap();
+    assert_eq!(tail.metadata().unwrap().len(), valid);
+    group(&live).leads().await;
+    let index = group(&live).send(order(2, Ask)).await;
+    group(&live).confirm(index).await;
+    live.shutdown().await;
+    let restarted = open(1, net.opts(Voter), mq).await;
+    group(&restarted).leads().await;
+    assert_eq!(group(&restarted).active(), 2);
+    restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_learner_stops_when_a_chunk_removal_cannot_be_synced() {
+    let (net, mq) = (Net::new(), Mq::new());
+    let [voter, learner] = net.start(PAIR, manual, |_| mq.clone()).await;
+    let leader = group(&voter);
+    group(&learner)
+        .confirm(leader.send(order(1, Ask)).await)
+        .await;
+    learner.shutdown().await;
+    let chunk = incomplete_tail(&net, 2);
+    let mut opts = net.opts(SnapshotLearner);
+    manual(&mut opts);
+    let learner = net.join(2, opts, mq).await;
+    leader.reconnect(2).await;
+    let g = group(&learner);
+    for id in 2..=4 {
+        g.confirm(leader.send(order(id, Ask)).await).await;
+    }
+    File::create(net.file(2, "wal/broken-directory")).unwrap();
+    g.trigger_snapshot().await;
+    let stopped = timeout(WAIT, learner.failed()).await.unwrap();
+    assert!(!chunk.exists());
     assert!(matches!(stopped, (1, Fatal::StorageError(_))));
     stop([learner, voter]).await;
 }

@@ -110,7 +110,9 @@ Each cluster uses its own S3 prefix. The Snapshot Learner needs read and write a
 
 If a running node lags too far behind, the leader forwards its snapshot, and the learner does not have to be online. Raise `install_snapshot_timeout_ms` (5,000 by default) for larger books.
 
-Before the WAL is opened, every file is rewritten in place and flushed, and a failure stops the start. After a failed flush the page cache may hold data that never reached the disk. Once rewritten, everything read back has been saved. Startup time grows with the WAL.
+The WAL library locks the directory exclusively before repairing an incomplete tail. The group holds that lock until shutdown. A failed flush can leave data in the page cache that never reached disk. Under the lock, startup rewrites and flushes the recovered segments, syncs the directory and finishes any outstanding cleanup. Failure at any step prevents startup. Startup time grows with the WAL.
+
+During a purge the writer syncs the purge record, then removes obsolete segments and syncs the directory. The record callback can fire before removal. The group waits for the writer to finish the entire purge on a blocking thread so that even an idle group stops on failure.
 
 ## 3. Order book
 
