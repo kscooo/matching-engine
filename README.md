@@ -47,6 +47,15 @@ The voters form the cluster by themselves once all are up, and recover by themse
 
 If any group stops abnormally, the process exits, and the other groups on the node change leaders too. It can restart automatically: before the WAL is opened, it is rewritten and flushed, so everything read from it has been saved. A dead disk makes the restarts fail repeatedly, so alert on the restart count. A voter must not rejoin with an emptied data directory, because it would forget its votes and the log entries it confirmed.
 
+To deploy on Kubernetes, first adapt the image, Kafka, S3 and disk in [deploy/match.yaml](./deploy/match.yaml). Grant S3 access to the service account of the pods:
+
+```bash
+docker build -t match-server .
+kubectl apply -f deploy/match.yaml
+```
+
+Nodes 1 to 3 vote and node 4 takes the snapshots, each on its own machine. An update replaces one node at a time, starting from the highest number. The disk must be able to follow its pod to another machine. With local disks, a node does not come back once its machine is lost. The upgrade port listens inside the pod only, so reach it with `kubectl port-forward match-1 7004`.
+
 The listing service [manages contracts](./DESIGN.md#listing-and-delisting) through `admin_addr`. Restrict this port to the listing service. Omit the setting to disable the listener. This example opens trading in three days and ends it seven days later.
 
 ```rust

@@ -1,0 +1,130 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: match
+data:
+  match.toml: |
+    data_dir = "/data"
+    raft_addr = "0.0.0.0:7000"
+    order_addr = "0.0.0.0:7001"
+    market_data_addr = "0.0.0.0:7002"
+    admin_addr = "0.0.0.0:7003"
+    upgrade_addr = "127.0.0.1:7004"
+    nodes = [
+      { id = 1, addr = "match-1.match:7000" },
+      { id = 2, addr = "match-2.match:7000" },
+      { id = 3, addr = "match-3.match:7000" },
+      { id = 4, addr = "match-4.match:7000" },
+    ]
+
+    [kafka]
+    client = { "bootstrap.servers" = "kafka:9092" }
+    topic = "match-events"
+
+    [s3]
+    bucket = "matching-snapshots"
+    prefix = "cluster-a"
+
+    [[groups]]
+    id = 1
+    contract_range = [1, 999999]
+    voters = [1, 2, 3]
+    snapshot_learners = [4]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: match
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: match
+  ports:
+    - { name: raft, port: 7000 }
+    - { name: orders, port: 7001 }
+    - { name: market-data, port: 7002 }
+    - { name: admin, port: 7003 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: match
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: match
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: match
+spec:
+  serviceName: match
+  replicas: 4
+  ordinals:
+    start: 1
+  podManagementPolicy: Parallel
+  minReadySeconds: 10
+  selector:
+    matchLabels:
+      app: match
+  template:
+    metadata:
+      labels:
+        app: match
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: match
+      containers:
+        - name: match
+          image: match-server:latest
+          args: [/etc/match/match.toml, --node-id, $(NODE_ID)]
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            - name: AWS_REGION
+              value: us-east-1
+          ports:
+            - { name: raft, containerPort: 7000 }
+            - { name: orders, containerPort: 7001 }
+            - { name: market-data, containerPort: 7002 }
+            - { name: admin, containerPort: 7003 }
+          readinessProbe:
+            tcpSocket:
+              port: orders
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+            limits:
+              memory: 4Gi
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /etc/match }
+      volumes:
+        - name: config
+          configMap:
+            name: match
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 100Gi

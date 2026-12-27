@@ -47,6 +47,15 @@ snapshot_learners = [4]
 
 任何一个组异常停止，进程就会退出，该节点上的其他组也随之切主。退出后可以自动重启：打开 WAL 前会把它重写并落盘，读到的内容都已保存。盘真坏了会反复重启失败，要对重启次数告警。投票节点不能清空数据目录后再加入，它会忘记投过的票和确认过的日志。
 
+部署到 Kubernetes 时，先按环境修改 [deploy/match.yaml](./deploy/match.yaml) 里的镜像、Kafka、S3 和磁盘。S3 权限授给 Pod 的服务账号：
+
+```bash
+docker build -t match-server .
+kubectl apply -f deploy/match.yaml
+```
+
+节点 1～3 投票，节点 4 打快照，各在一台机器上。更新时从编号最大的开始，一次换一个。磁盘要能跟着 Pod 换机器，用本地盘时，机器坏了这个节点就回不来。升级端口只在 Pod 内监听，用 `kubectl port-forward match-1 7004` 访问。
+
 上币服务通过独立的 `admin_addr` [管理合约](./DESIGN.zh-CN.md#上币与下币)。只允许上币服务访问这个端口，省略该配置就不开管理端口。下面的合约在三天后开盘，开盘七天后下币。
 
 ```rust
