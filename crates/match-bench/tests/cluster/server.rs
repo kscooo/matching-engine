@@ -2,28 +2,52 @@ use std::collections::BTreeSet;
 use std::env::var_os;
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::AtomicU16;
 use std::time::Instant;
 
 use rdkafka::mocking::MockCluster;
 use tokio::process::{Child, Command};
 use tonic::transport::Endpoint;
 
-use super::kafka::consume;
+use super::kafka::{Broker, consume};
 use super::listing::{Admin, delist, list};
 use super::orders::{Client, Desk, keep_trading, ran_once};
 use super::*;
 
 const TOPIC: &str = "events";
+static PORT: AtomicU16 = AtomicU16::new(0);
 
 struct Servers {
     dir: TempDir,
     ports: Vec<[u16; 4]>,
-    brokers: String,
+    broker: Broker,
     s3: u16,
     running: BTreeMap<usize, Child>,
 }
 
 impl Servers {
+    async fn launch() -> (Self, Arc<Mutex<s3::Service>>) {
+        let broker = MockCluster::new(1).unwrap();
+        broker.create_topic(TOPIC, 1, 1).unwrap();
+        let (endpoint, service) = s3::mock().await;
+        let first = 20_000 + (std::process::id() % 10_000) as u16;
+        let mut free = std::iter::repeat_with(|| first + PORT.fetch_add(1, SeqCst))
+            .filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
+        let ports = [[0; 4]; 5].map(|ports| ports.map(|_| free.next().unwrap()));
+        let mut servers = Self {
+            dir: tempdir().unwrap(),
+            ports: ports.into(),
+            broker,
+            s3: endpoint.port,
+            running: BTreeMap::new(),
+        };
+        for id in [1, 5, 4, 3, 2] {
+            servers.start(id);
+            sleep(Duration::from_millis(200)).await;
+        }
+        (servers, service)
+    }
+
     fn config(&self, id: usize) -> String {
         let [raft, orders, market_data, admin] = self.ports[id - 1];
         let nodes = (1..).zip(&self.ports);
@@ -56,7 +80,7 @@ snapshot_learners = [5]
 "#,
             self.dir.path().display(),
             nodes.collect::<Vec<_>>().join(", "),
-            self.brokers,
+            self.broker.bootstrap_servers(),
         )
     }
 
@@ -88,6 +112,30 @@ snapshot_learners = [5]
         });
         Client::new(channel.unwrap())
     }
+
+    fn admin(&self, id: usize) -> Admin {
+        let url = format!("http://127.0.0.1:{}", self.ports[id - 1][3]);
+        Admin::new(Endpoint::from_shared(url).unwrap().connect_lazy())
+    }
+
+    async fn delisted<const N: usize>(
+        &self,
+        admin: &Admin,
+        contracts: [u32; N],
+    ) -> [Vec<MatchEvent>; N] {
+        let mut ends = [0; N];
+        for (contract, end) in contracts.into_iter().zip(&mut ends) {
+            wait_until!(delist(admin, contract).await.is_ok());
+            *end = delist(admin, contract).await.unwrap().last_seq as usize;
+        }
+        let mut events = contracts.map(|_| vec![]);
+        wait_until!({
+            let seen = consume(&self.broker.bootstrap_servers(), TOPIC).await.mq;
+            events = contracts.map(|contract| seen.of(contract));
+            events.each_ref().map(Vec::len) == ends
+        });
+        events
+    }
 }
 
 async fn serve(path: &Path) {
@@ -101,21 +149,7 @@ async fn killed_servers_come_back() {
     if let Some(path) = var_os("MATCH_E2E_CONFIG") {
         return serve(Path::new(&path)).await;
     }
-    let broker = MockCluster::new(1).unwrap();
-    broker.create_topic(TOPIC, 1, 1).unwrap();
-    let (endpoint, service) = s3::mock().await;
-    let first = 20_000 + (std::process::id() % 10_000) as u16;
-    let mut free = (first..).filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok());
-    let mut servers = Servers {
-        dir: tempdir().unwrap(),
-        ports: vec![[0; 4]; 5],
-        brokers: broker.bootstrap_servers(),
-        s3: endpoint.port,
-        running: BTreeMap::new(),
-    };
-    for ports in &mut servers.ports {
-        *ports = ports.map(|_| free.next().unwrap());
-    }
+    let (mut servers, service) = Servers::launch().await;
     for (id, range, refusal) in [
         (1, "[1000, 2000]", "duplicate group 1"),
         (2, "[999, 1000]", "groups 1 and 2 share contracts"),
@@ -127,14 +161,8 @@ async fn killed_servers_come_back() {
         let error = match_server::run(config, 1).await.unwrap_err();
         assert_eq!(error.to_string(), refusal);
     }
-    for id in [1, 5, 4, 3, 2] {
-        servers.start(id);
-        sleep(Duration::from_millis(200)).await;
-    }
     let client = servers.dial(4).await;
-    let admin = Admin::connect(format!("http://127.0.0.1:{}", servers.ports[3][3]))
-        .await
-        .unwrap();
+    let admin = servers.admin(4);
     let orders = Admin::connect(format!("http://127.0.0.1:{}", servers.ports[3][1]))
         .await
         .unwrap();
@@ -163,18 +191,7 @@ async fn killed_servers_come_back() {
     }
     wait_until!(service.lock().published > 0 && service.lock().downloads >= 3);
     assert!(matches!(desk.ask(2, order(1, Ask)).await, Ok((None, ..))));
-    let mut ends = [0; 2];
-    for (contract, end) in (1..).zip(&mut ends) {
-        wait_until!(delist(&admin, contract).await.is_ok());
-        *end = delist(&admin, contract).await.unwrap().last_seq as usize;
-    }
-    let mut events = [vec![], vec![]];
-    wait_until!({
-        let seen = consume(&servers.brokers, TOPIC).await.mq;
-        events = [1, 2].map(|contract| seen.of(contract));
-        [0, 1].map(|i| events[i].len()) == ends
-    });
-    let [first, second] = events;
+    let [first, second] = servers.delisted(&admin, [1, 2]).await;
     ran_once(first, &done);
     assert_eq!(
         describe(second.last().unwrap()),
@@ -188,4 +205,70 @@ async fn killed_servers_come_back() {
         let status = timeout(WAIT, child.wait()).await.unwrap().unwrap();
         assert!(status.success(), "{status}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirmed_orders_survive_a_power_loss_of_every_server() {
+    use super::orders::trade;
+    const OPEN: u64 = 64;
+    let (mut servers, _) = Servers::launch().await;
+    let mut client = servers.dial(4).await;
+    wait_until!(list(&servers.admin(4), 1, Default::default()).await.is_ok());
+    let mut done = BTreeSet::new();
+    for round in 1..=3 {
+        let mut desk = Desk::open(&client).await;
+        wait_until!(desk.ask(1, cancel(1, 1)).await.is_ok());
+        let confirmed = Arc::new(Mutex::new(BTreeSet::new()));
+        let (base, seen) = ((round as u64) << 32, confirmed.clone());
+        let load = tokio::spawn(async move {
+            let mut desk = Desk::open(&client).await;
+            let mut sent = 0;
+            loop {
+                sent += 1;
+                desk.push(1, trade(base + sent));
+                if sent >= OPEN
+                    && let (request, Ok((None, ..))) = desk.reply().await
+                {
+                    seen.lock().insert(base + request);
+                }
+            }
+        });
+        wait_until!(confirmed.lock().len() > 500);
+        for server in servers.running.values_mut() {
+            server.start_kill().unwrap();
+        }
+        load.abort();
+        let _ = load.await;
+        for (_, mut server) in std::mem::take(&mut servers.running) {
+            server.wait().await.unwrap();
+        }
+        let dirs = (1..=5).map(|id| servers.dir.path().join(format!("node-{id}-market-1")));
+        let lost: u64 = dirs.map(|dir| disk::lose_unsynced(&dir)).sum();
+        let confirmed = std::mem::take(&mut *confirmed.lock());
+        println!("{} confirmed, {lost} bytes lost", confirmed.len());
+
+        for id in 1..=5 {
+            servers.start(id);
+        }
+        client = servers.dial(round).await;
+        let mut desk = Desk::open(&client).await;
+        let mut left: BTreeSet<_> = (base + 1..=confirmed.last().unwrap() + OPEN).collect();
+        done.extend(&left);
+        wait_until!({
+            let sent = left.iter().take(1_000);
+            let sent: BTreeMap<_, _> = sent.map(|&id| (desk.push(1, trade(id)), id)).collect();
+            for (request, result) in desk.replies(sent.len()).await {
+                let id = sent[&request];
+                if let Ok((reason, ..)) = result {
+                    let survived = reason == Some(DuplicateOrderId);
+                    assert!(survived || !confirmed.contains(&id), "{id} is lost");
+                    left.remove(&id);
+                }
+            }
+            left.is_empty()
+        });
+    }
+    let [events] = servers.delisted(&servers.admin(3), [1]).await;
+    ran_once(events, &done);
 }

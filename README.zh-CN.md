@@ -71,7 +71,7 @@ let reply = replies.message().await?;
 
 ## 测试和压测
 
-`cargo test --locked -p match-bench` 运行全部测试，内置 S3 和 Kafka 模拟服务，不需要外部环境。更多验证如下，`TMPDIR` 要指向真实磁盘：
+`cargo test --locked -p match-bench` 运行全部测试，内置 S3 和 Kafka 模拟服务，不需要外部环境。断电和磁盘故障用例只在 Linux 上运行：它们接管测试进程的 `fsync`，记下每个文件已同步的长度，断电时截掉其余部分。更多验证如下，`TMPDIR` 要指向真实磁盘：
 
 | 验证 | 命令 |
 |---|---|

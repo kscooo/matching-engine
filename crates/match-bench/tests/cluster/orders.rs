@@ -239,6 +239,10 @@ async fn a_cut_link_reports_unknown_outcomes_and_a_retry_finds_the_order() {
     finish(nodes, &mq).await;
 }
 
+pub(super) fn trade(id: u64) -> MatchCommand {
+    order(id, if id.is_multiple_of(2) { Bid } else { Ask })
+}
+
 pub(super) async fn keep_trading(
     client: &Client,
     contract: u32,
@@ -248,7 +252,6 @@ pub(super) async fn keep_trading(
     let mut desk = Desk::open(client).await;
     let (mut next, mut open) = (user << 32, BTreeMap::new());
     let (mut done, mut unknown) = (BTreeSet::new(), BTreeSet::new());
-    let trade = |id| order(id, if id % 2 == 0 { Bid } else { Ask });
     while Instant::now() < stop_at || !open.is_empty() {
         while Instant::now() < stop_at && open.len() < 64 {
             next += 1;

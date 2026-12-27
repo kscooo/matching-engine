@@ -16,7 +16,7 @@ use super::*;
 const PATIENCE: Duration = Duration::from_secs(15);
 const TOPIC: &str = "events";
 
-type Broker = MockCluster<'static, DefaultProducerContext>;
+pub(super) type Broker = MockCluster<'static, DefaultProducerContext>;
 
 fn settings(servers: &str, topic: &str, check_topic: bool, extra: &[(&str, &str)]) -> Kafka {
     let common = [("bootstrap.servers", servers), ("batch.num.messages", "1")];

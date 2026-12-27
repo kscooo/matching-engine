@@ -52,6 +52,8 @@ macro_rules! wait_until {
 
 mod books;
 mod chaos;
+#[cfg(target_os = "linux")]
+mod disk;
 mod election;
 mod groups;
 mod kafka;

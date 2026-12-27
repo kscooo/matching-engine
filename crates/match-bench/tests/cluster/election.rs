@@ -222,3 +222,53 @@ async fn run_stalled_leader(failover: bool) {
     timeout(WAIT, stuck.join_all()).await.unwrap();
     stop(nodes).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_amend_retried_after_an_election_keeps_later_fills_and_the_queue_position() {
+    let (net, mq) = (Net::new(), Mq::new());
+    let sinks = mq.split::<3>();
+    let nodes = net.start(VOTERS, plain, |i| sinks[i].clone()).await;
+    let all = groups(&nodes);
+    let [from, to, spare] = ring(&all).await;
+    let [old, next] = [all[from], all[to]];
+    all[spare].elect(false);
+    old.send(gtc(1, Bid, 99, 10)).await;
+    old.send(gtc(2, Ask, 100, 3)).await;
+    old.settle(&nodes).await;
+
+    sinks[from].block(true);
+    let change = amend(1, 1, 100, 8);
+    let first = old.check(change, None, 1).await;
+    sinks[from].stuck_on(first).await;
+    old.send(gtc(3, Bid, 100, 2)).await;
+    let last = old.check(gtc(4, Ask, 100, 2), None, 1).await;
+    wait_until!(next.applied() >= last);
+    assert_eq!(mq.trail(), ["accept 1 10", "accept 2 3"]);
+    net.isolate(old.node_id);
+    next.leads().await;
+    next.confirm(last).await;
+
+    let queue = [(100, 5)];
+    assert_eq!(next.depth(1).0, queue);
+    next.check(change, None, 0).await;
+    assert_eq!(next.depth(1).0, queue);
+    next.check(gtc(5, Ask, 100, 4), None, 2).await;
+    next.check(change, Some(OrderNotFound), 0).await;
+    net.heal(old.node_id);
+    next.reconnect(old.node_id).await;
+    next.settle(&nodes).await;
+    assert_eq!(
+        mq.trail()[2..],
+        [
+            "amend 1 8@100 left 8",
+            "trade 1x2 3@100 left 0",
+            "accept 3 2",
+            "trade 4x1 2@100 left 3",
+            "amend 1 8@100 left 3",
+            "trade 5x1 3@100 left 0",
+            "trade 5x3 1@100 left 1",
+            "reject 1 OrderNotFound",
+        ]
+    );
+    stop(nodes).await;
+}

@@ -71,7 +71,7 @@ let reply = replies.message().await?;
 
 ## Tests and benchmarks
 
-`cargo test --locked -p match-bench` runs all tests with built-in S3 and Kafka mocks and needs nothing external. Further checks are below. `TMPDIR` must be on a real disk:
+`cargo test --locked -p match-bench` runs all tests with built-in S3 and Kafka mocks and needs nothing external. The power-loss and failed-disk tests run on Linux only: they take over `fsync` in the test process, record the synced length of every file and cut off the rest when the power fails. Further checks are below. `TMPDIR` must be on a real disk:
 
 | Check | Command |
 |---|---|
