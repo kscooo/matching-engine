@@ -34,7 +34,7 @@ use crate::state_machine::MatchStateMachine;
 use crate::storage::log::LogStore;
 use crate::storage::s3::S3Snapshots;
 use crate::upgrade::UpgradeService;
-use crate::version::{Codecs, VersionReport, Versions};
+use crate::version::supports;
 
 const PEER_INFO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -116,7 +116,6 @@ pub struct GroupOptions {
     pub relay_config: RelayConfig,
     pub batcher_config: BatcherConfig,
     pub subscriber_backlog: usize,
-    pub supported_versions: Versions,
     pub required_members: BTreeSet<NodeId>,
 }
 
@@ -134,7 +133,6 @@ impl GroupOptions {
             relay_config: RelayConfig::default(),
             batcher_config: BatcherConfig::default(),
             subscriber_backlog: 65_536,
-            supported_versions: Versions::LATEST,
             required_members: BTreeSet::new(),
         }
     }
@@ -296,8 +294,7 @@ impl MultiRaftNode {
             role,
             &opts.contract_range,
         );
-        let codecs = Arc::new(Codecs::new(opts.supported_versions)?);
-        let mut log = LogStore::open(&dir, &identity, metrics.clone(), codecs.clone())?;
+        let mut log = LogStore::open(&dir, &identity, metrics.clone())?;
         let (outbox, relay_rx) = Outbox::new(opts.relay_config, observer.clone());
         let sm = MatchStateMachine::new(
             observer.clone(),
@@ -306,7 +303,7 @@ impl MultiRaftNode {
             self.directory.contracts.clone(),
             downstream.is_some().then(|| outbox.clone()),
             opts.subscriber_backlog,
-            codecs,
+            log.version.clone(),
         );
         sm.load(&mut log, opts.s3_snapshots.as_ref()).await?;
         let network = GroupNetwork::new(self.router.clone(), observer);
@@ -351,10 +348,8 @@ impl MultiRaftNode {
             upgrade_lock: Default::default(),
             contract_range: opts.contract_range,
         };
-        self.directory
-            .groups
-            .write()
-            .insert(group_id, Arc::new(served));
+        let served = Arc::new(served);
+        self.directory.groups.write().insert(group_id, served);
         let handle = ContractGroupHandle {
             node_id,
             group_id,
@@ -433,19 +428,10 @@ impl MultiRaftNode {
         for id in learners {
             if membership.get_node(&id).is_none() {
                 self.check_peer(g, id, false).await?;
-                let peer: VersionReport = self
-                    .router
-                    .call(
-                        id,
-                        Lane::Replication,
-                        group_id,
-                        Rpc::Versions,
-                        PEER_INFO_TIMEOUT,
-                    )
-                    .await?;
-                ensure!(peer.node_id == id, "wrong learner at node {id}");
-                peer.supported
-                    .check(g.state_machine.activation().versions)?;
+                let peer = self.router.versions(id, group_id).await;
+                let max = peer.context("learner unavailable")?.supported;
+                let active = g.state_machine.activation().versions;
+                ensure!(supports(max, active), "incompatible learner {id}");
                 let node = BasicNode::new(&cluster);
                 g.raft.add_learner(id, node, true).await?;
             }

@@ -120,21 +120,9 @@ snapshot_learners = [5]
     }
 
     #[cfg(target_os = "linux")]
-    fn upgrade(&self, id: usize) -> upgrade::Admin {
-        let url = format!("http://127.0.0.1:{}", self.ports[id - 1][4]);
-        upgrade::Admin::new(Endpoint::from_shared(url).unwrap().connect_lazy())
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn power_loss(&mut self) -> u64 {
-        for server in self.running.values_mut() {
-            server.start_kill().unwrap();
-        }
-        for (_, mut server) in std::mem::take(&mut self.running) {
-            server.wait().await.unwrap();
-        }
-        let dirs = (1..=5).map(|id| self.dir.path().join(format!("node-{id}-market-1")));
-        dirs.map(|dir| disk::lose_unsynced(&dir)).sum()
+    fn upgrade(&self) -> upgrade::Admin {
+        let addr = format!("http://127.0.0.1:{}", self.ports[3][4]);
+        upgrade::Admin::new(Endpoint::from_shared(addr).unwrap().connect_lazy())
     }
 
     async fn delisted<const N: usize>(
@@ -155,60 +143,6 @@ snapshot_learners = [5]
         });
         events
     }
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn upgrade_survives_power_loss_immediately_after_activation() {
-    let (mut servers, service) = Servers::launch().await;
-    let admin = servers.admin(4);
-    wait_until!(list(&admin, 1, Default::default()).await.is_ok());
-    let mut desk = Desk::open(&servers.dial(4).await).await;
-    wait_until!(desk.ask(1, order(1, Ask)).await.is_ok());
-    for port in [servers.ports[3][1], servers.ports[3][3]] {
-        let client = upgrade::Admin::connect(format!("http://127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        let error = upgrade::status(&client).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Unimplemented);
-    }
-    let client = servers.upgrade(4);
-    upgrade::ready(&client, 5).await;
-    let before = upgrade::status(&client).await.unwrap().current.unwrap();
-    assert_eq!(before.active, Some(match_raft::Versions::V1.into()));
-    servers.running.remove(&5).unwrap().kill().await.unwrap();
-    servers.start(5);
-    let paths = [1, 2, 3, 4, 5].map(|id| {
-        servers
-            .dir
-            .path()
-            .join(format!("node-{id}-market-1/snapshot.bin"))
-    });
-    wait_until!(
-        Duration::from_secs(15),
-        paths.iter().all(|path| path.exists())
-    );
-    let original = service.lock().object.as_ref().unwrap().body.clone();
-    upgrade::ready(&client, 5).await;
-    let active = upgrade::activate(&client, match_raft::Versions::V2, 0)
-        .await
-        .unwrap();
-    servers.power_loss().await;
-    for path in paths {
-        assert_eq!(std::fs::read(path).unwrap(), original);
-    }
-    for id in 1..=5 {
-        servers.start(id);
-    }
-    let client = servers.upgrade(4);
-    upgrade::ready(&client, 5).await;
-    let after = upgrade::status(&client).await.unwrap();
-    assert_eq!(after.current, Some(active));
-    let mut desk = Desk::open(&servers.dial(4).await).await;
-    let fill = desk.ask(1, order(2, Bid)).await.unwrap();
-    assert_eq!((fill.0, fill.1), (None, 1));
-    let [events] = servers.delisted(&servers.admin(4), [1]).await;
-    assert_eq!(untimed(events), expected(&[order(1, Ask), order(2, Bid)]));
 }
 
 async fn serve(path: &Path) {
@@ -292,6 +226,8 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
     for round in 1..=3 {
         let mut desk = Desk::open(&client).await;
         wait_until!(desk.ask(1, cancel(1, 1)).await.is_ok());
+        let mut admin = servers.upgrade();
+        timeout(WAIT, upgrade::ready(&mut admin)).await.unwrap();
         let confirmed = Arc::new(Mutex::new(BTreeSet::new()));
         let (base, seen) = ((round as u64) << 32, confirmed.clone());
         let load = tokio::spawn(async move {
@@ -308,9 +244,19 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
             }
         });
         wait_until!(confirmed.lock().len() > 500);
-        let lost = servers.power_loss().await;
+        let active = upgrade::activate(&mut admin, match_raft::SUPPORTED)
+            .await
+            .unwrap();
+        for server in servers.running.values_mut() {
+            server.start_kill().unwrap();
+        }
         load.abort();
         let _ = load.await;
+        for (_, mut server) in std::mem::take(&mut servers.running) {
+            server.wait().await.unwrap();
+        }
+        let dirs = (1..=5).map(|id| servers.dir.path().join(format!("node-{id}-market-1")));
+        let lost: u64 = dirs.map(|dir| disk::lose_unsynced(&dir)).sum();
         let confirmed = std::mem::take(&mut *confirmed.lock());
         println!("{} confirmed, {lost} bytes lost", confirmed.len());
 
@@ -318,6 +264,10 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
             servers.start(id);
         }
         client = servers.dial(round).await;
+        let recovered = timeout(WAIT, upgrade::ready(&mut servers.upgrade()))
+            .await
+            .unwrap();
+        assert_eq!(recovered, active);
         let mut desk = Desk::open(&client).await;
         let mut left: BTreeSet<_> = (base + 1..=confirmed.last().unwrap() + OPEN).collect();
         done.extend(&left);

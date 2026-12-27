@@ -2,7 +2,6 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use bincode::Options;
 use bytes::Bytes;
 use match_core::BookSnapshot;
 use serde::{Deserialize, Serialize};
@@ -10,8 +9,9 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::config::{GroupId, Snapshot, SnapshotMeta};
+use crate::invalid;
 use crate::relay::DownstreamBatch;
-use crate::{Activation, Versions, invalid};
+use crate::version::{Activation, BASELINE, SUPPORTED, supports};
 
 const MAGIC: &[u8] = b"MATCH-SNAPSHOT\n";
 
@@ -37,12 +37,7 @@ pub(crate) fn seal(header: &Header, state: &State) -> io::Result<Bytes> {
     let mut data = MAGIC.to_vec();
     bincode::serialize_into(&mut data, header).map_err(invalid)?;
     let mut out = BufWriter::new(zstd::Encoder::new(&mut data, 1)?);
-    match header.activation.versions.snapshot {
-        1 => bincode::serialize_into(&mut out, state),
-        2 => bincode::DefaultOptions::new().serialize_into(&mut out, state),
-        _ => return Err(invalid("unsupported snapshot format")),
-    }
-    .map_err(invalid)?;
+    bincode::serialize_into(&mut out, state).map_err(invalid)?;
     out.into_inner().map_err(|e| e.into_error())?.finish()?;
     let checksum = Sha256::digest(&data);
     data.extend_from_slice(&checksum);
@@ -60,10 +55,10 @@ pub(crate) fn open(data: &[u8]) -> io::Result<(Header, &[u8])> {
     let mut state = &content[MAGIC.len()..];
     let header: Header = bincode::deserialize_from(&mut state).map_err(invalid)?;
     let Activation { versions, index } = header.activation;
-    if !Versions::LATEST.supports(versions) {
+    if !supports(SUPPORTED, versions) {
         return Err(invalid("unsupported snapshot format"));
     }
-    if (versions == Versions::V1) != (index == 0)
+    if (versions == BASELINE) != (index == 0)
         || index > header.meta.last_log_id.map_or(0, |id| id.index)
     {
         return Err(invalid("invalid snapshot activation"));
@@ -71,14 +66,9 @@ pub(crate) fn open(data: &[u8]) -> io::Result<(Header, &[u8])> {
     Ok((header, state))
 }
 
-pub(crate) fn decode(version: u32, state: &[u8]) -> io::Result<State> {
+pub(crate) fn decode(state: &[u8]) -> io::Result<State> {
     let mut input = BufReader::new(zstd::Decoder::with_buffer(state)?);
-    let state = match version {
-        1 => bincode::deserialize_from(&mut input),
-        2 => bincode::DefaultOptions::new().deserialize_from(&mut input),
-        _ => return Err(invalid("unsupported snapshot format")),
-    }
-    .map_err(invalid)?;
+    let state = bincode::deserialize_from(&mut input).map_err(invalid)?;
     if !input.fill_buf()?.is_empty() {
         return Err(invalid("trailing snapshot bytes"));
     }
@@ -92,13 +82,9 @@ pub(crate) fn parse(data: Bytes) -> io::Result<(Header, Snapshot)> {
     Ok((header, Snapshot { meta, snapshot }))
 }
 
-pub(crate) fn load(path: &Path, supported: Versions) -> io::Result<Option<Snapshot>> {
+pub(crate) fn load(path: &Path) -> io::Result<Option<Snapshot>> {
     match fs::read(path) {
-        Ok(data) => {
-            let (header, snapshot) = parse(data.into())?;
-            supported.check(header.activation.versions)?;
-            Ok(Some(snapshot))
-        }
+        Ok(data) => Ok(Some(parse(data.into())?.1)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }

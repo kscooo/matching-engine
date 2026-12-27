@@ -93,6 +93,7 @@ async fn a_new_plan_needs_the_current_revision_and_overrules_the_old_timer() {
         let invalid = plan(0, open, Some(close)).await;
         assert_eq!(invalid, Err(Code::InvalidArgument));
     }
+    assert_eq!(plan(77, start, Some(end)).await, Err(Code::AlreadyExists));
     assert_eq!(info(&admin, 9).await.unwrap_err().code(), Code::NotFound);
     let first = plan(0, start, Some(end)).await.unwrap();
     plan(0, start, Some(end)).await.unwrap();
@@ -196,6 +197,10 @@ async fn snapshot_and_wal_recover_missed_deadlines_and_future_plans() {
     let (open, close) = (unix_ns() + 2 * SECOND, unix_ns() + 3 * SECOND);
     list(&admin, 7, hours(open, None)).await.unwrap();
     delist(&admin, 7).await.unwrap();
+    let gone = info(&admin, 7).await.unwrap();
+    let rejected = replan(&admin, 7, hours(open + DAY, None), gone.revision).await;
+    assert_eq!(rejected.unwrap_err().code(), Code::AlreadyExists);
+    assert_eq!(info(&admin, 7).await.unwrap(), gone);
     list(&admin, 8, hours(0, Some(close))).await.unwrap();
     let future = list(&admin, 9, hours(open + DAY, None)).await.unwrap();
     let applied = g.check_on(8, order(1, Bid), None, 0).await.log_index;
@@ -219,6 +224,7 @@ async fn snapshot_and_wal_recover_missed_deadlines_and_future_plans() {
     for (contract, last_seq) in [(7, 0), (8, 2), (10, 0)] {
         assert_eq!(status(&admin, contract, Delisted).await.last_seq, last_seq);
     }
+    assert_eq!(info(&admin, 7).await.unwrap(), gone);
     let pending = info(&admin, 9).await.unwrap();
     assert_eq!(pending.status(), Pending);
     assert_eq!(pending.revision, moved.log_index);

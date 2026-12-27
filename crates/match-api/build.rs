@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     tonic_prost_build::configure()
         .btree_map(".")
+        .type_attribute(
+            "exchange.v1.Versions",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
         .compile_fds(protox::compile(files, ["proto"])?)?;
     Ok(())
 }

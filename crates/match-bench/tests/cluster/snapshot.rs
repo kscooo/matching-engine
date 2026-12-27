@@ -39,6 +39,10 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     wait_until!(g.purged() >= Some(first));
     assert_eq!(g.snapshot_index(), Some(trade));
     assert_eq!(g.stored().await, producer.stored().await);
+    let mut admin = upgrade::dial(&voter).await;
+    let active = upgrade::activate(&mut admin, match_raft::SUPPORTED)
+        .await
+        .unwrap();
     learner.shutdown().await;
     let mut last = trade;
     for &cmd in &cmds[2..] {
@@ -63,6 +67,9 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     let g = group(&voter);
     g.leads().await;
     assert_eq!(std::fs::read(file).unwrap(), original);
+    let restored = g.state_machine.activation();
+    assert_eq!(restored.index, active.activation_index);
+    assert_eq!(restored.versions, match_raft::SUPPORTED);
     g.confirm(last).await;
     assert_eq!(sink.attempts.lock()[0], trade);
     assert_eq!(mq.untimed(), expected(&cmds));
@@ -408,7 +415,7 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
         ("unsupported snapshot format", &|b| b[0] ^= 1),
         ("unsupported snapshot format", &|b| b[MAGIC_BYTES] = 255),
         ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 12] = 1),
-        ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 4] = 2),
+        ("unsupported snapshot format", &|b| b[MAGIC_BYTES + 4] = 255),
         ("unsupported snapshot format", &|b| b.truncate(8)),
         ("wrong snapshot group", &|b| b[group_offset] ^= 1),
         ("invalid recovery snapshot", &|b| b[watermark + 7] ^= 1),

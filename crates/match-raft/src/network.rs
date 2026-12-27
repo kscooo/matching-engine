@@ -182,19 +182,17 @@ impl RaftTransport for RaftService {
     async fn call(&self, request: Request<RaftRequest>) -> RpcResult {
         let RaftRequest { group_id, payload } = request.into_inner();
         let group = self.group(group_id)?;
-        let ServedGroup {
-            raft, identity, sm, ..
-        } = &*group;
+        let raft = &group.raft;
         let payload = match decode(&payload)? {
             Rpc::Versions => {
                 if raft.metrics().borrow_watched().running_state.is_err() {
                     return Err(Status::unavailable("group stopped"));
                 }
-                encode(&sm.version_report())
+                encode(&group.sm.version_report())
             }
             Rpc::PeerInfo => {
                 let initialized = raft.is_initialized().await.map_err(internal)?;
-                encode(&(identity, initialized))
+                encode(&(group.identity, initialized))
             }
             Rpc::AppendEntries(rpc) => {
                 let result = raft.append_entries(rpc).await.map_err(internal)?;
@@ -218,7 +216,7 @@ impl RaftTransport for RaftService {
         let first = parts.message().await?;
         let first = first.ok_or_else(|| Status::invalid_argument("empty snapshot stream"))?;
         let group = self.group(first.group_id)?;
-        let ServedGroup { raft, sm, .. } = &*group;
+        let raft = &group.raft;
         let vote = decode(&first.payload)?;
         let mut data = Vec::new();
         while let Some(part) = parts.message().await? {
@@ -229,11 +227,7 @@ impl RaftTransport for RaftService {
         }
         let parsed = spawn_blocking(move || snapshot::parse(data.into())).await;
         let parsed = parsed.map_err(internal)?;
-        let (header, snapshot) = parsed.map_err(|e| Status::data_loss(e.to_string()))?;
-        sm.version_report()
-            .supported
-            .check(header.activation.versions)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let (_, snapshot) = parsed.map_err(|e| Status::data_loss(e.to_string()))?;
         let reply = raft.install_full_snapshot(vote, snapshot).await;
         let payload = encode(&reply.map_err(internal)?)?;
         Ok(Response::new(RaftReply { payload }))

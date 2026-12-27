@@ -69,22 +69,6 @@ let mut replies = client.submit(futures::stream::iter([request])).await?.into_in
 let reply = replies.message().await?;
 ```
 
-## 滚动升级
-
-**本次从 V1 重新起步。** 旧 Demo 的快照和 WAL 不能直接使用。首次部署请用空数据目录和新的 S3 前缀，旧集群不能与这版混跑。
-
-在 TOML 顶层设置 `upgrade_addr = "127.0.0.1:7004"` 开启独立的 [UpgradeAdmin](./crates/match-api/proto/upgrade.proto) 运维端口，默认关闭。仅允许运维人员访问，Raft 端口仅对集群内部开放。下面以第 1 组首次从 V1 全部升到 V2 为例，先查版本，确认所有成员就绪且支持目标版本后再执行第二条命令。
-
-```bash
-grpcurl -plaintext -import-path crates/match-api/proto -proto upgrade.proto \
-  -d '{"groupId":1}' 127.0.0.1:7004 exchange.v1.UpgradeAdmin/GetVersion
-grpcurl -plaintext -import-path crates/match-api/proto -proto upgrade.proto \
-  -d '{"groupId":1,"expectedActivationIndex":"0","target":{"engine":2,"log":2,"snapshot":2}}' \
-  127.0.0.1:7004 exchange.v1.UpgradeAdmin/ActivateVersion
-```
-
-每组单独激活。后续请求的 `expectedActivationIndex` 填查询返回的 `current.activationIndex`，初始值为 0。只更新程序不会改变撮合行为。激活后的恢复仍可能需要旧快照和旧日志，详见[升级与重放](./DESIGN.zh-CN.md#升级与重放)。
-
 ## 测试和压测
 
 `cargo test --locked -p match-bench` 运行全部测试，内置 S3 和 Kafka 模拟服务，不需要外部环境。断电和磁盘故障用例只在 Linux 上运行：它们接管测试进程的 `fsync`，记下每个文件已同步的长度，断电时截掉其余部分。更多验证如下，`TMPDIR` 要指向真实磁盘：

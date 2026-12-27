@@ -5,45 +5,35 @@ use futures::future::join_all;
 use match_api::proto::upgrade_admin_client::UpgradeAdminClient;
 use match_api::proto::upgrade_admin_server::UpgradeAdmin;
 use match_api::proto::{
-    self, ActivateVersionRequest, ActivationReply, GetVersionRequest, GroupVersion, MemberVersion,
+    ActivateVersionRequest, ActivationReply, GetVersionRequest, GroupVersion, MemberVersion,
 };
 use openraft::ReadPolicy;
 use openraft::async_runtime::WatchReceiver;
 use tokio::time::timeout;
-use tonic::transport::Channel;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, transport::Channel};
 
-use crate::config::{Directory, GroupId, LogId, RaftPayload, ServedGroup};
+use crate::config::{Directory, GroupId, LogId, NodeId, RaftPayload, ServedGroup};
 use crate::network::{GrpcRouter, Lane, Rpc};
-use crate::version::{Activation, VersionReport, Versions};
+use crate::version::{Activation, VersionReport, supports};
 
+type Client = UpgradeAdminClient<Channel>;
+type Reply<T> = Result<Response<T>, Status>;
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-impl From<proto::Versions> for Versions {
-    fn from(v: proto::Versions) -> Self {
-        Self {
-            engine: v.engine,
-            log: v.log,
-            snapshot: v.snapshot,
-        }
+impl GrpcRouter {
+    pub(crate) async fn versions(&self, id: NodeId, group: GroupId) -> Option<VersionReport> {
+        let rpc = self.call(id, Lane::Replication, group, Rpc::Versions, TIMEOUT);
+        rpc.await.ok().filter(|p: &VersionReport| p.node_id == id)
     }
 }
 
-impl From<Versions> for proto::Versions {
-    fn from(v: Versions) -> Self {
-        Self {
-            engine: v.engine,
-            log: v.log,
-            snapshot: v.snapshot,
+impl Activation {
+    fn reply(self, group_id: GroupId) -> ActivationReply {
+        ActivationReply {
+            group_id,
+            active: Some(self.versions),
+            activation_index: self.index,
         }
-    }
-}
-
-fn reply(group_id: GroupId, state: Activation) -> ActivationReply {
-    ActivationReply {
-        group_id,
-        active: Some(state.versions.into()),
-        activation_index: state.index,
     }
 }
 
@@ -55,103 +45,78 @@ pub(crate) struct UpgradeService {
 }
 
 impl UpgradeService {
-    fn route(
-        &self,
-        id: GroupId,
-    ) -> Result<(Arc<ServedGroup>, Option<UpgradeAdminClient<Channel>>), Status> {
+    fn route(&self, id: GroupId) -> Result<(Arc<ServedGroup>, Option<Client>), Status> {
         let group = self.directory.groups.read().get(&id).cloned();
         let group = group.ok_or_else(|| Status::not_found("group not hosted here"))?;
         let Err(leader) = group.raft.as_leader() else {
             return Ok((group, None));
         };
-        let id = leader
-            .leader_id
-            .filter(|_| self.forwards)
-            .ok_or_else(|| Status::unavailable("no leader"))?;
+        let peer = leader.leader_id.filter(|_| self.forwards);
+        let id = peer.ok_or_else(|| Status::unavailable("no leader"))?;
         let channel = self.router.channel(id, Lane::Orders)?;
-        Ok((group, Some(UpgradeAdminClient::new(channel))))
+        Ok((group, Some(Client::new(channel))))
     }
 
-    async fn current(&self, group: &ServedGroup) -> Result<VersionReport, Status> {
+    async fn inspect(
+        &self,
+        group: &ServedGroup,
+    ) -> Result<(LogId, Activation, Vec<MemberVersion>), Status> {
         let read = group.raft.ensure_linearizable(ReadPolicy::ReadIndex);
         if !matches!(timeout(TIMEOUT, read).await, Ok(Ok(_))) {
             return Err(Status::unavailable("no leader"));
         }
-        Ok(group.sm.version_report())
-    }
-
-    async fn members(
-        &self,
-        group: &ServedGroup,
-        local: &VersionReport,
-    ) -> Result<(LogId, Vec<MemberVersion>), Status> {
-        let members = group
-            .raft
-            .metrics()
-            .borrow_watched()
-            .membership_config
-            .clone();
-        let membership = local
-            .membership
-            .filter(|id| Some(*id) == *members.log_id())
-            .ok_or_else(|| Status::aborted("membership changed, retry"))?;
-        if local.cluster.is_none() || members.get_joint_config().len() != 1 {
-            return Err(Status::failed_precondition("membership is not stable"));
+        let metrics = group.raft.metrics();
+        let members = metrics.borrow_watched().membership_config.clone();
+        let local = group.sm.version_report();
+        let Some(membership) = local.membership else {
+            return Err(Status::unavailable("not initialized"));
+        };
+        if local.cluster.is_none()
+            || members.get_joint_config().len() != 1
+            || members.log_id() != &local.membership
+        {
+            return Err(Status::aborted("membership changing"));
         }
         let group_id = group.sm.group_id();
-        let mut ids = group.required_members.clone();
-        ids.extend(members.nodes().map(|(&id, _)| id));
-        let probe = |id| {
-            let voter = members.voter_ids().any(|v| v == id);
-            let joined = members.get_node(&id).is_some();
-            async move {
-                let remote: Option<VersionReport>;
-                let peer = if id == local.node_id {
-                    Some(local)
-                } else {
-                    remote = self
-                        .router
-                        .call(id, Lane::Replication, group_id, Rpc::Versions, TIMEOUT)
-                        .await
-                        .ok();
-                    remote.as_ref().filter(|peer| peer.node_id == id)
-                };
-                let ready = joined
-                    && peer.is_some_and(|p| {
-                        p.cluster == local.cluster
-                            && p.membership == local.membership
-                            && p.active == local.active
-                    });
-                MemberVersion {
-                    node_id: id,
-                    voter,
-                    ready,
-                    supported: peer.map(|p| p.supported.into()),
-                    active: peer.map(|p| p.active.versions.into()),
-                    activation_index: peer.map_or(0, |p| p.active.index),
-                }
+        let probe = async |id| {
+            let peer = if id == local.node_id {
+                Some(local.clone())
+            } else {
+                self.router.versions(id, group_id).await
+            };
+            let ready = members.get_node(&id).is_some()
+                && peer.as_ref().is_some_and(|p| {
+                    p.cluster == local.cluster
+                        && p.membership == local.membership
+                        && p.active == local.active
+                });
+            MemberVersion {
+                node_id: id,
+                voter: members.voter_ids().any(|v| v == id),
+                supported: peer.as_ref().map(|p| p.supported),
+                active: peer.as_ref().map(|p| p.active.versions),
+                activation_index: peer.map_or(0, |p| p.active.index),
+                ready,
             }
         };
-        Ok((membership, join_all(ids.into_iter().map(probe)).await))
+        let mut ids = group.required_members.clone();
+        ids.extend(members.nodes().map(|(&id, _)| id));
+        let reports = join_all(ids.into_iter().map(probe)).await;
+        Ok((membership, local.active, reports))
     }
 }
 
 #[tonic::async_trait]
 impl UpgradeAdmin for UpgradeService {
-    async fn get_version(
-        &self,
-        request: Request<GetVersionRequest>,
-    ) -> Result<Response<GroupVersion>, Status> {
-        let request = request.into_inner();
-        let id = request.group_id;
+    async fn get_version(&self, request: Request<GetVersionRequest>) -> Reply<GroupVersion> {
+        let id = request.get_ref().group_id;
         let (group, forward) = self.route(id)?;
         if let Some(mut client) = forward {
             return client.get_version(request).await;
         }
-        let local = self.current(&group).await?;
-        let (_, members) = self.members(&group, &local).await?;
+        let (_, active, members) = self.inspect(&group).await?;
         Ok(Response::new(GroupVersion {
-            current: Some(reply(id, local.active)),
+            current: Some(active.reply(id)),
             members,
         }))
     }
@@ -159,66 +124,47 @@ impl UpgradeAdmin for UpgradeService {
     async fn activate_version(
         &self,
         request: Request<ActivateVersionRequest>,
-    ) -> Result<Response<ActivationReply>, Status> {
-        let request = request.into_inner();
-        let id = request.group_id;
+    ) -> Reply<ActivationReply> {
+        let id = request.get_ref().group_id;
         let (group, forward) = self.route(id)?;
         if let Some(mut client) = forward {
             return client.activate_version(request).await;
         }
-        let target = request
-            .target
-            .map(Versions::from)
-            .ok_or_else(|| Status::invalid_argument("missing target"))?;
+        let req = request.into_inner();
+        let Some(target) = req.target else {
+            return Err(Status::invalid_argument("missing target"));
+        };
         let _guard = group.upgrade_lock.lock().await;
-        let local = self.current(&group).await?;
-        if local.active.versions == target {
-            return Ok(Response::new(reply(id, local.active)));
+        let (membership, active, members) = self.inspect(&group).await?;
+        if active.versions == target {
+            return Ok(Response::new(active.reply(id)));
         }
-        if request.expected_activation_index != local.active.index {
-            return Err(Status::aborted(
-                "activation changed, read the current version",
-            ));
+        let expected_index = req.expected_activation_index;
+        if expected_index != active.index {
+            return Err(Status::aborted("activation changed"));
         }
-        if !local.active.versions.can_upgrade_to(target) {
-            return Err(Status::invalid_argument(
-                "versions must advance one step without downgrades",
-            ));
+        if !active.allows(target, expected_index) {
+            return Err(Status::invalid_argument("invalid version step"));
         }
-        let (membership, members) = self.members(&group, &local).await?;
-        for member in members {
-            let id = member.node_id;
-            if !member.ready {
-                return Err(Status::failed_precondition(format!(
-                    "node {id} is unavailable or has not caught up"
-                )));
-            }
-            if !member
-                .supported
-                .is_some_and(|v| Versions::from(v).supports(target))
-            {
-                return Err(Status::failed_precondition(format!(
-                    "node {id} does not support {target:?}"
-                )));
+        for m in members {
+            if !m.ready || !m.supported.is_some_and(|max| supports(max, target)) {
+                let reason = format!("node {} not ready for target", m.node_id);
+                return Err(Status::failed_precondition(reason));
             }
         }
         let entry = RaftPayload::ActivateVersion {
-            expected_index: local.active.index,
+            expected_index,
             membership,
             target,
         };
-        if !matches!(
-            timeout(TIMEOUT, group.raft.client_write(entry)).await,
-            Ok(Ok(_))
-        ) {
-            return Err(Status::unknown(
-                "activation outcome unknown, check GetVersion or retry",
-            ));
+        let write = group.raft.client_write(entry);
+        if !matches!(timeout(TIMEOUT, write).await, Ok(Ok(_))) {
+            return Err(Status::unknown("check GetVersion or retry"));
         }
         let active = group.sm.activation();
         if active.versions != target {
-            return Err(Status::aborted("membership or activation changed, retry"));
+            return Err(Status::aborted("membership or activation changed"));
         }
-        Ok(Response::new(reply(id, active)))
+        Ok(Response::new(active.reply(id)))
     }
 }

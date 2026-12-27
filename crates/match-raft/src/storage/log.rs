@@ -4,9 +4,9 @@ use std::io;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
-use bincode::Options;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader};
@@ -22,7 +22,7 @@ use crate::config::{Entry, LogId, RaftPayload, TypeConfig, Vote, cluster_id};
 use crate::invalid;
 use crate::metrics::{GroupMetrics, monotonic_ns};
 use crate::storage::snapshot::persist;
-use crate::version::Codecs;
+use crate::version::{BASELINE, SUPPORTED};
 
 const MAX_SENT_COMMANDS: usize = 1 << 16;
 
@@ -46,46 +46,6 @@ impl<T: DeserializeOwned> Decode for MsgPack<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Record {
-    version: u32,
-    entry: Entry,
-}
-
-impl Encode for Record {
-    fn encode<W: io::Write>(&self, mut w: W) -> io::Result<usize> {
-        w.write_all(&self.version.to_le_bytes())?;
-        let mut writer = OffsetWriter::new(&mut w);
-        match self.version {
-            1 => rmp_serde::encode::write(&mut writer, &self.entry).map_err(io::Error::other)?,
-            2 => bincode::DefaultOptions::new()
-                .serialize_into(&mut writer, &self.entry)
-                .map_err(io::Error::other)?,
-            _ => return Err(invalid("unsupported WAL format")),
-        }
-        Ok(4 + writer.offset())
-    }
-}
-
-impl Decode for Record {
-    fn decode<R: io::Read>(mut r: R) -> io::Result<Self> {
-        let mut tag = [0; 4];
-        r.read_exact(&mut tag)?;
-        let version = u32::from_le_bytes(tag);
-        let entry = match version {
-            1 => MsgPack::decode(r)?.0,
-            2 => bincode::DefaultOptions::new()
-                .deserialize_from(r)
-                .map_err(|e| match *e {
-                    bincode::ErrorKind::Io(e) => e,
-                    e => invalid(e),
-                })?,
-            _ => return Err(invalid("unsupported WAL format")),
-        };
-        Ok(Self { version, entry })
-    }
-}
-
 struct Flushed(Box<dyn FnOnce(io::Result<()>) + Send>);
 
 impl raft_log::Callback for Flushed {
@@ -99,7 +59,7 @@ struct WalTypes;
 
 impl raft_log::Types for WalTypes {
     type LogId = MsgPack<LogId>;
-    type LogPayload = Record;
+    type LogPayload = (u32, MsgPack<Entry>);
     type Vote = MsgPack<Vote>;
     type Callback = Flushed;
     type UserData = MsgPack<String>;
@@ -118,7 +78,7 @@ pub(crate) struct LogStore {
     log: Arc<RwLock<RaftLog<WalTypes>>>,
     metrics: Arc<GroupMetrics>,
     lifetime: watch::Sender<()>,
-    codecs: Arc<Codecs>,
+    pub version: Arc<AtomicU32>,
 }
 
 impl LogStore {
@@ -126,7 +86,6 @@ impl LogStore {
         dir: &Path,
         identity: &impl Serialize,
         metrics: Arc<GroupMetrics>,
-        codecs: Arc<Codecs>,
     ) -> io::Result<Self> {
         let identity = bincode::serialize(identity).map_err(io::Error::other)?;
         check_identity(dir, &identity)?;
@@ -136,7 +95,7 @@ impl LogStore {
             log: Arc::new(RwLock::new(RaftLog::open(Arc::new(config))?)),
             metrics,
             lifetime: watch::channel(()).0,
-            codecs,
+            version: Arc::new(AtomicU32::new(BASELINE.log)),
         })
     }
 
@@ -152,14 +111,10 @@ impl LogStore {
             return Ok(entries);
         }
         for entry in log.read(start, end) {
-            let record = entry?.1;
-            if record.version > self.codecs.supported.log {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "unsupported WAL format",
-                ));
+            let (version, MsgPack(entry)) = entry?.1;
+            if !(BASELINE.log..=SUPPORTED.log).contains(&version) {
+                return Err(invalid("unsupported WAL format"));
             }
-            let entry = record.entry;
             if let EntryPayload::Normal(RaftPayload::Batch { commands: sent, .. }) = &entry.payload
             {
                 commands += sent.len();
@@ -294,8 +249,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 cluster = cluster_id(members);
             }
         });
-        let version = self.codecs.log();
-        log.append(entries.map(|entry| (MsgPack(entry.log_id()), Record { version, entry })))?;
+        let version = self.version.load(Relaxed);
+        log.append(entries.map(|e| (MsgPack(e.log_id()), (version, MsgPack(e)))))?;
         if let Some(id) = cluster {
             log.save_user_data(Some(MsgPack(id)))?;
         }

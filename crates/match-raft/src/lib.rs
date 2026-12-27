@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use batcher::{BatcherConfig, CommandBatcher};
 pub use config::{GroupId, MatchRaft, NodeId, NodeRole, RaftPayload, TypeConfig};
+pub use match_api::proto::Versions;
 pub use multi_raft::{
     ContractGroupHandle, GroupOptions, MultiRaftNode, SnapshotSchedule, check_groups,
     wait_for_leader,
@@ -28,7 +29,7 @@ pub use network::GrpcRouter;
 pub use relay::{DeliveryFuture, DownstreamSink, RelayConfig, Session};
 pub use state_machine::MatchStateMachine;
 pub use storage::s3::S3Snapshots;
-pub use version::{Activation, Versions};
+pub use version::{Activation, BASELINE, SUPPORTED};
 
 pub fn unix_ns() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);

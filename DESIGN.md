@@ -84,24 +84,11 @@ The project is at an early stage and uses gRPC to get features and recovery righ
 
 ### Upgrades and replay
 
-Each Raft group starts at V1 with activation index zero. It tracks matching semantics (`engine`), the WAL payload format (`log`) and the snapshot body format (`snapshot`) separately. Submit all three targets together. Each can stay at its current value or advance by one. A rule change can advance `engine` alone.
+This demo supports V1 only. Use a fresh data directory and S3 prefix for this baseline. A reschedule requires an existing, listed contract and its current revision. The three numbers in [version.rs](./crates/match-raft/src/version.rs) describe matching rules, WAL records and snapshot bodies. The binary advertises its capabilities. Replacing it leaves the active versions unchanged.
 
-1. Upgrade snapshot and market data learners first, then followers one at a time. Transfer leadership and upgrade the former leader. All replicas keep the active semantics throughout the rollout. To rehearse with a V1 node, set `supported_versions = { engine = 1, log = 1, snapshot = 1 }` at the top level of its TOML file. The default is the binary's maximum. Configuration can only lower that limit.
-2. A node hosting the group forwards [GetVersion and ActivateVersion](./crates/match-api/proto/upgrade.proto) to its leader. The leader uses ReadIndex to establish the current version, then checks all configured and actual members, including learners. A member is `ready` when it responds with the same cluster ID, membership log ID and activation as the leader. Activation also requires support for the target on every node. Joint membership, missing members and insufficient capabilities block the change.
-3. The leader replicates the expected activation index, membership log ID and target. Each replica checks the first two again at apply time and ignores stale proposals. A successful reply returns the activation index. The next command uses the new rules. A retry for the same target returns the original index. After a timeout or election, query the group before retrying. Downgrades are rejected.
-4. With a snapshot at index 100 and activation at 120, restore the snapshot, replay 101 through 119 under the old rules, switch at 120 and process 121 onward under the new rules. Activation can finish before a new snapshot exists. Purge covered logs only after persisting the snapshot. Resync from a healthy replica if required recovery data is missing.
+Enable [UpgradeAdmin](./crates/match-api/proto/upgrade.proto) with the optional top-level `upgrade_addr`. Restrict it to operators. During a future rollout, upgrade learners and followers first, transfer leadership, then replace the old leader. Check `GetVersion` per group. Send `ActivateVersion` with the observed activation index and all three targets. Each component may stay or advance one step. All members must be ready and support the target. Retrying the same target returns the original index.
 
-| Dimension | V1 | V2 |
-|---|---|---|
-| Matching | Initial rescheduling behavior | Rescheduling cannot create a missing contract or modify a delisted one |
-| WAL payload | MessagePack | bincode with variable-width integers |
-| Snapshot body | bincode with fixed-width integers | bincode with variable-width integers |
-
-The fixed snapshot marker is `MATCH-SNAPSHOT\n`. The stable header stores the three versions, activation index, group ID, watermark and Raft metadata. SHA-256 covers the header and Zstd-compressed body. The learner freezes the activation and books together. Installing the snapshot restores the versions for subsequent replay.
-
-`raft-log` still manages the WAL. Each entry payload starts with a little-endian 32-bit format number. A replica switches its local writer when it applies the activation. Already queued or replicated entries can retain the old encoding. Decode each record using its own tag. Only a committed activation changes the matching rules. Replicas can therefore use different encodings on disk.
-
-After activation, every binary must support the active versions. Keep older readers and matching semantics as long as offline replicas, S3 backups or retained WALs can still need them. Future commands must also preserve wire compatibility during mixed deployments. This baseline starts at V1 and provides no migration from the previous demo.
+The committed activation takes effect at one Raft index after rechecking membership and the previous activation. Each WAL record carries its format. Snapshots keep the active versions and index. If a crash precedes the next snapshot, replay under the old rules up to the activation. Keep the old readers and rules until all retained recovery paths have moved past it.
 
 ### Snapshots
 
