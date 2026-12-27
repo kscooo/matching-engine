@@ -32,6 +32,7 @@ use crate::config::{
 };
 use crate::metrics::{GroupObserver, monotonic_ns};
 use crate::storage::snapshot;
+use crate::version::VersionReport;
 
 pub mod proto {
     tonic::include_proto!("matchengine.raft.v2");
@@ -72,6 +73,8 @@ pub enum Rpc {
     PreVote(VoteRequest<TypeConfig>),
     TransferLeader(TransferLeaderRequest<TypeConfig>),
     Versions,
+    InspectUpgrade,
+    ActivateUpgrade(VersionReport),
 }
 
 fn internal(error: impl ToString) -> Status {
@@ -168,7 +171,7 @@ fn flatten<T, E: std::error::Error + 'static>(
         .map_err(|e| Unreachable::new(&e))
 }
 
-struct RaftService(Directory);
+struct RaftService(Directory, GrpcRouter);
 
 impl RaftService {
     fn group(&self, group_id: GroupId) -> Result<Arc<ServedGroup>, Status> {
@@ -190,6 +193,8 @@ impl RaftTransport for RaftService {
                 }
                 encode(&group.sm.version_report())
             }
+            Rpc::InspectUpgrade => encode(&self.1.inspect(&group).await?),
+            Rpc::ActivateUpgrade(expected) => encode(&self.1.activate(&group, expected).await?),
             Rpc::PeerInfo => {
                 let initialized = raft.is_initialized().await.map_err(internal)?;
                 encode(&(group.identity, initialized))
@@ -234,8 +239,8 @@ impl RaftTransport for RaftService {
     }
 }
 
-pub(crate) fn raft_service(directory: Directory) -> Routes {
-    let service = RaftTransportServer::new(RaftService(directory));
+pub(crate) fn raft_service(directory: Directory, router: GrpcRouter) -> Routes {
+    let service = RaftTransportServer::new(RaftService(directory, router));
     Routes::new(service.max_decoding_message_size(MAX_MESSAGE))
 }
 

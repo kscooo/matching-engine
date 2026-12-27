@@ -84,11 +84,11 @@ The project is at an early stage and uses gRPC to get features and recovery righ
 
 ### Upgrades and replay
 
-Groups start at 1. Restrict the optional `upgrade_addr` to operators. Replace learners and followers first, transfer leadership and replace the former leader. Deploy the same executable everywhere. Call [ActivateUpgrade](./crates/match-api/proto/upgrade.proto) once per group with only `group_id`. Use `GetVersion` to inspect progress.
+Upgrade learners and followers, transfer leadership and replace the former leader. Use the same configuration and executable on every node. Restrict `upgrade_addr` to operators. On any node, [GetVersions()](./crates/match-api/proto/upgrade.proto) lists versions, leaders and members for all configured groups. Call `ActivateAllGroups()` once. Both requests are empty.
 
-The leader checks every member's executable SHA-256, membership and activation. Replicas increment the version at the same committed Raft entry on first activation or a change of build. Retrying the current build returns the original result. Snapshots record the version, build ID and activation index. After a crash before the next snapshot, replay from the previous snapshot and advance at the activation entry.
+If any group is unready or executable hashes differ, preflight rejects the batch before activation. Otherwise groups commit independently. Retry the whole request on timeout or if `failed` lists unconfirmed groups. Each group starts at 1 and increments on applying the activation entry. Retries skip the active build. After a crash before the next snapshot, replay the WAL from the previous snapshot to recover the activation.
 
-Use a fresh data directory and S3 prefix for this layout. Snapshot bodies use named fields. New fields can use `Option` or explicit defaults. A missing required field fails recovery. Changes to field semantics or matching rules still need migration or the previous logic until activation.
+Switching from positional to named snapshot fields requires a fresh data directory and S3 prefix. New fields can use `Option` or explicit defaults. A missing required field fails recovery. Changes to field semantics or matching rules still need migration or the previous logic until activation.
 
 ### Snapshots
 

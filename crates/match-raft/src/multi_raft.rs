@@ -201,10 +201,9 @@ impl MultiRaftNode {
 
     pub async fn serve(&self, bind_addr: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
         let orders = self.order_entry(false);
-        let services = raft_service(self.directory.clone())
+        let services = raft_service(self.directory.clone(), self.router.clone())
             .add_service(orders)
-            .add_service(self.contract_admin(false))
-            .add_service(self.upgrade_admin(false));
+            .add_service(self.contract_admin(false));
         Ok(spawn_grpc_server(bind_addr, "Raft", services).await?)
     }
 
@@ -231,17 +230,18 @@ impl MultiRaftNode {
     pub async fn serve_upgrade(
         &self,
         bind_addr: SocketAddr,
+        voters: BTreeMap<GroupId, BTreeSet<NodeId>>,
     ) -> Result<(SocketAddr, JoinHandle<()>)> {
-        let service = Routes::new(self.upgrade_admin(true));
-        Ok(spawn_grpc_server(bind_addr, "upgrade admin", service).await?)
-    }
-
-    fn upgrade_admin(&self, forwards: bool) -> UpgradeAdminServer<UpgradeService> {
-        UpgradeAdminServer::new(UpgradeService {
-            directory: self.directory.clone(),
+        ensure!(
+            !voters.is_empty() && voters.values().all(|v| !v.is_empty()),
+            "upgrade requires voters for every group"
+        );
+        let service = UpgradeAdminServer::new(UpgradeService {
             router: self.router.clone(),
-            forwards,
-        })
+            voters: Arc::new(voters),
+            build_id: crate::version::build_id().await?,
+        });
+        Ok(spawn_grpc_server(bind_addr, "upgrade admin", Routes::new(service)).await?)
     }
 
     fn contract_admin(&self, forwards: bool) -> ContractAdminServer<ContractAdminService> {

@@ -44,8 +44,8 @@ impl Activation {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct VersionReport {
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionReport {
     pub node_id: NodeId,
     pub build_id: BuildId,
     pub active: Activation,

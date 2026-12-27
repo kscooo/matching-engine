@@ -121,8 +121,11 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
         .s3
         .map(|s3| S3Snapshots::from_env(&s3.bucket, &s3.prefix));
     let s3 = s3.transpose()?;
-    let mut hosted = config.groups;
-    hosted.retain(|group| group.role(node_id).is_some());
+    let hosted: Vec<_> = config
+        .groups
+        .iter()
+        .filter(|group| group.role(node_id).is_some())
+        .collect();
     ensure!(!hosted.is_empty(), "node {node_id} hosts no group");
 
     let mut node = MultiRaftNode::new(node_id, router);
@@ -147,7 +150,12 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
         tracing::info!(node_id, %admin, "serving contract admin");
     }
     if let Some(addr) = config.upgrade_addr {
-        let (upgrade, _) = node.serve_upgrade(addr).await?;
+        let voters = config
+            .groups
+            .iter()
+            .map(|g| (g.id, g.voters.clone()))
+            .collect();
+        let (upgrade, _) = node.serve_upgrade(addr, voters).await?;
         tracing::info!(node_id, %upgrade, "serving upgrade admin");
     }
     let (market_data, _) = node.serve_market_data(config.market_data_addr).await?;

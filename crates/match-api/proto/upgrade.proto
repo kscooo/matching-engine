@@ -2,13 +2,22 @@ syntax = "proto3";
 
 package exchange.v1;
 
+import "google/protobuf/empty.proto";
+
 service UpgradeAdmin {
-  rpc GetVersion(GroupRequest) returns (GroupVersion);
-  rpc ActivateUpgrade(GroupRequest) returns (ActivationReply);
+  rpc GetVersions(google.protobuf.Empty) returns (Versions);
+  rpc ActivateAllGroups(google.protobuf.Empty) returns (UpgradeResult);
 }
 
-message GroupRequest {
-  uint32 group_id = 1;
+message Versions {
+  map<uint32, GroupVersion> groups = 1;
+}
+
+message UpgradeResult {
+  uint32 total = 1;
+  uint32 success = 2;
+  repeated uint32 failed = 3;
+  repeated ActivationReply activations = 4;
 }
 
 message ActivationReply {
@@ -30,4 +39,6 @@ message MemberVersion {
 message GroupVersion {
   ActivationReply current = 1;
   repeated MemberVersion members = 2;
+  uint64 leader_id = 3;
+  bool ready = 4;
 }

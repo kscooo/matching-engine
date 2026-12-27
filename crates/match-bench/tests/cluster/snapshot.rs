@@ -397,7 +397,7 @@ async fn upgraded_snapshot_restores_defaulted_fields_without_reactivating() {
     group(&learner).publish_to(g, end).await;
     assert!(g.purged().unwrap() >= active.activation_index);
     let hash = g.hash();
-    stop([learner, voter]).await;
+    voter.shutdown().await;
     let path = net.file(1, "snapshot.bin");
     let mut data = std::fs::read(&path).unwrap();
     data.truncate(data.len() - 32);
@@ -406,7 +406,7 @@ async fn upgraded_snapshot_restores_defaulted_fields_without_reactivating() {
     std::fs::write(path, data).unwrap();
     let mut opts = net.opts(Voter);
     opts.s3_snapshots = None;
-    let voter = open(1, opts, mq.clone()).await;
+    let voter = net.join(1, opts, mq.clone()).await;
     let g = group(&voter);
     g.leads().await;
     assert_eq!(g.hash(), hash);
@@ -419,7 +419,7 @@ async fn upgraded_snapshot_restores_defaulted_fields_without_reactivating() {
     );
     let end = g.check(order(2, Bid), None, 1).await;
     g.confirm(end).await;
-    finish([voter], &mq).await;
+    finish([voter, learner], &mq).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
