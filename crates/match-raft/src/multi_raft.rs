@@ -448,8 +448,12 @@ impl MultiRaftNode {
                 while server.borrow_watched().state != ServerState::Shutdown
                     && server.changed().await.is_ok()
                 {}
-                let stopped = g.raft.is_initialized().await;
-                (g.group_id, stopped.expect_err("a stopped group"))
+                let mut metrics = g.raft.metrics();
+                while metrics.borrow_watched().running_state.is_ok()
+                    && metrics.changed().await.is_ok()
+                {}
+                let result = metrics.borrow_watched().running_state.clone();
+                (g.group_id, result.err().unwrap_or(Fatal::Stopped))
             })
         });
         select_all(stopped).await.0

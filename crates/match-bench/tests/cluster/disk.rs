@@ -65,9 +65,8 @@ fn sync(fd: c_int, call: c_long) -> c_int {
     while path.with_file_name(STUCK).exists() {
         std::thread::sleep(Duration::from_millis(1));
     }
-    if path.with_file_name(BROKEN).exists()
-        || path.ends_with("wal") && path.join("broken-directory").exists()
-    {
+    let directory_error = path.ends_with("wal") && path.join("broken-directory").exists();
+    if directory_error || path.with_file_name(BROKEN).exists() {
         set_mark(fd, FAILED, mark(fd, SYNCED).unwrap_or(0));
         unsafe { *libc::__errno_location() = libc::EIO };
         return -1;
@@ -198,6 +197,8 @@ async fn an_idle_learner_stops_when_a_chunk_removal_cannot_be_synced() {
     g.trigger_snapshot().await;
     let stopped = timeout(WAIT, learner.failed()).await.unwrap();
     assert!(!chunk.exists());
+    let wal = File::open(net.file(2, "wal")).unwrap();
+    assert!(mark(wal.as_raw_fd(), FAILED).is_some());
     assert!(matches!(stopped, (1, Fatal::StorageError(_))));
     stop([learner, voter]).await;
 }
