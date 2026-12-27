@@ -246,6 +246,12 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
         wait_until!(confirmed.lock().len() > 500);
         let active = upgrade::activate(&admin).await.unwrap();
         assert_eq!(active.version, 2);
+        let dirs = [1, 2, 3, 4, 5].map(|id| servers.dir.path().join(format!("node-{id}-market-1")));
+        let stuck = dirs.each_ref().map(|dir| dir.join("wal/stuck"));
+        for path in &stuck {
+            std::fs::write(path, []).unwrap();
+        }
+        sleep(Duration::from_millis(100)).await;
         for server in servers.running.values_mut() {
             server.start_kill().unwrap();
         }
@@ -254,10 +260,12 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
         for (_, mut server) in std::mem::take(&mut servers.running) {
             server.wait().await.unwrap();
         }
-        let dirs = (1..=5).map(|id| servers.dir.path().join(format!("node-{id}-market-1")));
-        let lost: u64 = dirs.map(|dir| disk::lose_unsynced(&dir)).sum();
+        for path in stuck {
+            std::fs::remove_file(path).unwrap();
+        }
+        let lost: u64 = dirs.iter().map(|dir| disk::lose_unsynced(dir)).sum();
+        assert!(lost > 0);
         let confirmed = std::mem::take(&mut *confirmed.lock());
-        println!("{} confirmed, {lost} bytes lost", confirmed.len());
 
         for id in 1..=5 {
             servers.start(id);
@@ -285,5 +293,41 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
         });
     }
     let [events] = servers.delisted(&servers.admin(3), [1]).await;
+    ran_once(events, &done);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_with_a_failed_disk_exits_while_the_others_keep_trading() {
+    let (mut servers, _) = Servers::launch().await;
+    let client = servers.dial(4).await;
+    let admin = servers.admin(4);
+    wait_until!(list(&admin, 1, Default::default()).await.is_ok());
+    let mut desk = Desk::open(&client).await;
+    wait_until!(desk.ask(1, cancel(1, 1)).await.is_ok());
+    let mut done = BTreeSet::new();
+    for id in [1, 2, 3] {
+        let until = Instant::now() + Duration::from_millis(2_500);
+        let fault = async {
+            sleep(Duration::from_millis(500)).await;
+            let wal = servers.dir.path().join(format!("node-{id}-market-1/wal"));
+            let broken = wal.join("broken");
+            std::fs::write(&broken, []).unwrap();
+            let mut server = servers.running.remove(&id).unwrap();
+            let status = timeout(WAIT, server.wait()).await.unwrap().unwrap();
+            assert_eq!(status.code(), Some(1));
+            std::fs::remove_file(broken).unwrap();
+            assert!(disk::has_stale_cache(&wal));
+            servers.start(id);
+        };
+        let (ran, ()) = tokio::join!(keep_trading(&client, 1, id as u64, until), fault);
+        assert!(ran.len() > 200, "{}", ran.len());
+        done.extend(ran);
+        let mut desk = Desk::open(&servers.dial(id).await).await;
+        wait_until!(desk.ask(1, cancel(1, 1)).await.is_ok());
+        let wal = servers.dir.path().join(format!("node-{id}-market-1/wal"));
+        assert!(!disk::has_stale_cache(&wal));
+    }
+    let [events] = servers.delisted(&admin, [1]).await;
     ran_once(events, &done);
 }

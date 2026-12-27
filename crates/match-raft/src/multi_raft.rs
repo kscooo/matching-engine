@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use futures::future::select_all;
 use match_api::proto::contract_admin_server::ContractAdminServer;
 use match_api::proto::order_entry_server::OrderEntryServer;
 use match_api::proto::upgrade_admin_server::UpgradeAdminServer;
 use match_core::ContractId;
 use openraft::async_runtime::WatchReceiver;
-use openraft::{BasicNode, Config, SnapshotPolicy};
+use openraft::errors::Fatal;
+use openraft::{BasicNode, Config, ServerState, SnapshotPolicy};
 use raft_log::FlushMetrics;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
@@ -19,7 +21,7 @@ use tonic::service::Routes;
 
 use crate::batcher::{BatcherConfig, CommandBatcher};
 use crate::config::{
-    Directory, GroupId, LogId, MatchRaft, NodeId, NodeRole, ServedGroup, cluster_id,
+    Directory, GroupId, LogId, MatchRaft, NodeId, NodeRole, ServedGroup, TypeConfig, cluster_id,
     new_cluster_node,
 };
 use crate::contract_admin::ContractAdminService;
@@ -439,6 +441,20 @@ impl MultiRaftNode {
             }
         }
         Ok(())
+    }
+
+    pub async fn failed(&self) -> (GroupId, Fatal<TypeConfig>) {
+        let stopped = self.groups.values().map(|g| {
+            Box::pin(async {
+                let mut server = g.raft.server_metrics();
+                while server.borrow_watched().state != ServerState::Shutdown
+                    && server.changed().await.is_ok()
+                {}
+                let stopped = g.raft.is_initialized().await;
+                (g.group_id, stopped.expect_err("a stopped group"))
+            })
+        });
+        select_all(stopped).await.0
     }
 
     pub async fn shutdown(self) {

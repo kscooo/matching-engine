@@ -45,6 +45,8 @@ snapshot_learners = [4]
 
 The voters form the cluster by themselves once all are up, and recover by themselves after a restart. Without `[s3]` there is no snapshot backup and the WAL keeps growing. A group can also have `market_data_learners`. The voters of a group cannot be changed through the config yet.
 
+If any group stops abnormally, the process exits, and the other groups on the node change leaders too. It can restart automatically: before the WAL is opened, it is rewritten and flushed, so everything read from it has been saved. A dead disk makes the restarts fail repeatedly, so alert on the restart count. A voter must not rejoin with an emptied data directory, because it would forget its votes and the log entries it confirmed.
+
 The listing service [manages contracts](./DESIGN.md#listing-and-delisting) through `admin_addr`. Restrict this port to the listing service. Omit the setting to disable the listener. This example opens trading in three days and ends it seven days later.
 
 ```rust

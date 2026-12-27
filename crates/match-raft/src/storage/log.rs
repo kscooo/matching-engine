@@ -2,6 +2,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::io;
 use std::ops::{Bound, RangeBounds};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -16,7 +17,7 @@ use raft_log::{Config, FlushMetrics, RaftLog};
 use rmp_serde::decode::Error as DecodeError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::{RwLock, oneshot, watch};
+use tokio::sync::{RwLock, RwLockWriteGuard, oneshot, watch};
 
 use crate::Activation;
 use crate::config::{Entry, LogId, RaftPayload, TypeConfig, Vote, cluster_id};
@@ -46,11 +47,27 @@ impl<T: DeserializeOwned> Decode for MsgPack<T> {
     }
 }
 
-struct Flushed(Box<dyn FnOnce(io::Result<()>) + Send>);
+struct Flushed(Option<Box<dyn FnOnce(io::Result<()>) + Send>>);
+
+impl Flushed {
+    fn new(done: impl FnOnce(io::Result<()>) + Send + 'static) -> Self {
+        Self(Some(Box::new(done)))
+    }
+}
 
 impl raft_log::Callback for Flushed {
-    fn send(self, result: io::Result<()>) {
-        (self.0)(result);
+    fn send(mut self, result: io::Result<()>) {
+        if let Some(done) = self.0.take() {
+            done(result);
+        }
+    }
+}
+
+impl Drop for Flushed {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(Err(io::Error::other("the WAL writer stopped")));
+        }
     }
 }
 
@@ -91,6 +108,9 @@ impl LogStore {
         check_identity(dir, &identity)?;
         let mut config = Config::new(dir.join("wal").to_string_lossy());
         config.wal.flush_batch_wait = Some(Duration::ZERO);
+        for file in fs::read_dir(dir.join("wal"))? {
+            rewrite(&file?.path())?;
+        }
         Ok(Self {
             log: Arc::new(RwLock::new(RaftLog::open(Arc::new(config))?)),
             metrics,
@@ -144,6 +164,27 @@ impl LogStore {
         drop(self);
         let _ = closed.changed().await;
     }
+}
+
+fn rewrite(path: &Path) -> io::Result<()> {
+    let file = fs::File::options().read(true).write(true).open(path)?;
+    let (mut buffer, mut offset) = (vec![0; 1 << 20], 0);
+    loop {
+        let read = file.read_at(&mut buffer, offset)?;
+        if read == 0 {
+            return file.sync_all();
+        }
+        file.write_all_at(&buffer[..read], offset)?;
+        offset += read as u64;
+    }
+}
+
+async fn persisted(mut log: RwLockWriteGuard<'_, RaftLog<WalTypes>>) -> io::Result<()> {
+    let (tx, rx) = oneshot::channel();
+    let done = Flushed::new(|result| drop(tx.send(result)));
+    log.flush(true, Some(done))?;
+    drop(log);
+    rx.await.map_err(io::Error::other)?
 }
 
 fn check_identity(dir: &Path, identity: &[u8]) -> io::Result<()> {
@@ -211,14 +252,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut log = self.log.write().await;
-            log.save_vote(MsgPack(*vote))?;
-            let done = Flushed(Box::new(|result| drop(tx.send(result))));
-            log.flush(true, Some(done))?;
-        }
-        rx.await.map_err(io::Error::other)?
+        let mut log = self.log.write().await;
+        log.save_vote(MsgPack(*vote))?;
+        persisted(log).await
     }
 
     async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
@@ -254,7 +290,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         if let Some(id) = cluster {
             log.save_user_data(Some(MsgPack(id)))?;
         }
-        log.flush(true, Some(Flushed(Box::new(flushed))))?;
+        log.flush(true, Some(Flushed::new(flushed)))?;
         Ok(())
     }
 
@@ -271,7 +307,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         let mut log = self.log.write().await;
         if (log.log_state().purged()).is_none_or(|purged| purged.0.index < id.index) {
             log.purge(MsgPack(id))?;
-            log.flush(true, None)?;
+            persisted(log).await?;
         }
         Ok(())
     }

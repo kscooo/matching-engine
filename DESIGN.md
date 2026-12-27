@@ -110,6 +110,8 @@ Each cluster uses its own S3 prefix. The Snapshot Learner needs read and write a
 
 If a running node lags too far behind, the leader forwards its snapshot, and the learner does not have to be online. Raise `install_snapshot_timeout_ms` (5,000 by default) for larger books.
 
+Before the WAL is opened, every file is rewritten in place and flushed, and a failure stops the start. After a failed flush the page cache may hold data that never reached the disk. Once rewritten, everything read back has been saved. Startup time grows with the WAL.
+
 ## 3. Order book
 
 Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one price fill in FIFO order, and cancels take O(1).

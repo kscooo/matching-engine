@@ -167,6 +167,10 @@ pub async fn run(config: Config, node_id: NodeId) -> Result<()> {
     };
     tokio::select! {
         result = terminated() => result?,
+        (group, error) = node.failed() => {
+            tracing::error!(node_id, group, %error, "group failed");
+            std::process::exit(1);
+        }
         () = formed => {}
     }
     tracing::info!(node_id, "stopping");
