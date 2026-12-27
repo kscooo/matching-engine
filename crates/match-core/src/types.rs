@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use serde::{Deserialize, Serialize};
+
+pub const RULE_VERSIONS: RangeInclusive<u32> = 1..=1;
 
 pub type ContractId = u32;
 pub type OrderId = u64;

@@ -3,7 +3,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use bytes::Bytes;
-use match_core::BookSnapshot;
+use match_core::{BookSnapshot, RULE_VERSIONS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -55,12 +55,9 @@ pub(crate) fn open(data: &[u8]) -> io::Result<(Header, &[u8])> {
     let mut state = &content[MAGIC.len()..];
     let header: Header = bincode::deserialize_from(&mut state).map_err(invalid)?;
     let a = header.activation;
-    let initial = Activation::default();
-    if a != initial
-        && (a.version <= initial.version
-            || a.build_id == initial.build_id
-            || a.index < u64::from(a.version - initial.version)
-            || a.index > header.meta.last_log_id.map_or(0, |id| id.index))
+    if !RULE_VERSIONS.contains(&a.version)
+        || (a.version == *RULE_VERSIONS.start()) != (a.index == 0)
+        || a.index > header.meta.last_log_id.map_or(0, |id| id.index)
     {
         return Err(invalid("invalid snapshot activation"));
     }

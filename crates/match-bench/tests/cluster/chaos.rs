@@ -315,7 +315,7 @@ async fn random_faults_never_change_what_was_matched() {
             let cmd = load.command(contract, stream);
             assert!(stream[0].timestamp_ns >= book.state.timestamp_ns);
             book.state.timestamp_ns = stream[0].timestamp_ns;
-            let result = book.execute(cmd);
+            let result = book.execute(cmd, INITIAL_VERSION);
             let model = std::mem::take(&mut book.state.events);
             let (actual, rest) = stream.split_at(model.len().min(stream.len()));
             assert_eq!(actual, model, "contract {contract}, {cmd:?}");

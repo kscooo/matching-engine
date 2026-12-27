@@ -241,7 +241,6 @@ impl MultiRaftNode {
         let service = UpgradeAdminServer::new(UpgradeService {
             router: self.router.clone(),
             voters: Arc::new(voters),
-            build_id: crate::version::build_id().await?,
         });
         Ok(spawn_grpc_server(bind_addr, "upgrade admin", Routes::new(service)).await?)
     }
@@ -281,7 +280,6 @@ impl MultiRaftNode {
         );
         let raft_config = opts.raft_config()?;
         let observer = Arc::new(GroupObserver {
-            build_id: crate::version::build_id().await?,
             node_id,
             group_id,
             metrics: Default::default(),
@@ -431,10 +429,10 @@ impl MultiRaftNode {
             if membership.get_node(&id).is_none() {
                 self.check_peer(g, id, false).await?;
                 let peer = self.router.versions(id, group_id).await;
-                let build = peer.context("learner unavailable")?.build_id;
+                let supported = peer.context("learner unavailable")?.max_supported_version;
                 ensure!(
-                    build == g.state_machine.version_report().build_id,
-                    "different learner build"
+                    supported >= g.state_machine.activation().version,
+                    "learner {id} does not support active rules"
                 );
                 let node = BasicNode::new(&cluster);
                 g.raft.add_learner(id, node, true).await?;

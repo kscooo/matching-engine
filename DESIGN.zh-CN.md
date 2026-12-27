@@ -84,11 +84,11 @@ topic 要求 3 副本，`min.insync.replicas=2`，不压实，不允许落后副
 
 ### 升级与重放
 
-先升级 Learner 和 Follower，转移 Leader 后升级原主。所有节点使用同一份配置和可执行文件。仅向运维开放 `upgrade_addr`。在任一节点调用 [GetVersions()](./crates/match-api/proto/upgrade.proto) 查看配置中所有组的版本、Leader 和成员状态，调用 `ActivateAllGroups()` 一次激活全部组。两个接口都不传参数。
+仅向运维开放 `upgrade_addr`。先升级 Learner 和 Follower，转移 Leader 后升级原主。[GetVersions()](./crates/match-api/proto/upgrade.proto) 显示各组生效版本和各成员支持的最高版本。`ActivateAllGroups({target_version: 1})` 指定所有组的目标。Demo 仅支持 1，启动即生效。
 
-预检发现任一组未就绪或程序 SHA-256 不一致，整批不写激活日志。通过后各组独立提交。超时或 `failed` 非空时可整批重试。每组从 1 开始，应用激活日志时加一，已激活当前构建的组跳过。新快照生成前掉电，可从旧快照重放 WAL 恢复激活状态。
+任一组未就绪、成员支持的最高版本不同、目标不受支持或会降级，整批拒绝。预检通过后各组独立提交，已达目标的组不再写日志。超时或 `failed` 非空可原样重试。
 
-从旧的按位置编码的快照切换到按字段名编码时，需要空数据目录和新 S3 前缀。新增可选字段用 `Option` 或明确的默认值，缺失必填字段时拒绝恢复。改变字段含义或撮合规则仍需显式迁移或保留激活前的执行逻辑。
+撮合按已提交版本执行。快照记录版本和激活位置，新快照生成前掉电可从旧快照重放 WAL，重放仍需旧规则。新增快照字段用 `Option` 或明确的默认值。由按构建激活的旧 Demo 切换时需用空数据目录和新 S3 前缀。
 
 ### 快照
 

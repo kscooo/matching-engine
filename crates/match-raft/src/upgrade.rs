@@ -5,7 +5,10 @@ use std::time::Duration;
 use futures::future::{join_all, select_ok};
 use futures::{StreamExt, stream};
 use match_api::proto::upgrade_admin_server::UpgradeAdmin;
-use match_api::proto::{ActivationReply, GroupVersion, MemberVersion, UpgradeResult, Versions};
+use match_api::proto::{
+    ActivationReply, GroupVersion, MemberVersion, UpgradeRequest, UpgradeResult, Versions,
+};
+use match_core::RULE_VERSIONS;
 use openraft::ReadPolicy;
 use openraft::async_runtime::WatchReceiver;
 use serde::{Deserialize, Serialize};
@@ -14,7 +17,7 @@ use tonic::{Request, Response, Status};
 
 use crate::config::{GroupId, NodeId, RaftPayload, ServedGroup};
 use crate::network::{GrpcRouter, Lane, Rpc};
-use crate::version::{Activation, BuildId, VersionReport};
+use crate::version::{Activation, VersionReport};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const PARALLEL: usize = 16;
@@ -24,7 +27,6 @@ impl Activation {
         ActivationReply {
             group_id,
             version: self.version,
-            build_id: self.build_id.to_vec(),
             activation_index: self.index,
         }
     }
@@ -37,10 +39,9 @@ pub(crate) struct Inspection {
 }
 
 impl Inspection {
-    fn ready(&self, build: BuildId) -> bool {
-        self.leader.build_id == build
+    fn ready(&self) -> bool {
+        self.leader.max_supported_version == *RULE_VERSIONS.end()
             && self.members.iter().all(|m| m.ready)
-            && (self.leader.active.build_id == build || self.leader.active.version < u32::MAX)
     }
 }
 
@@ -79,7 +80,7 @@ impl GrpcRouter {
             };
             let ready = members.get_node(&id).is_some()
                 && peer.as_ref().is_some_and(|p| {
-                    p.build_id == local.build_id
+                    p.max_supported_version == local.max_supported_version
                         && p.cluster == local.cluster
                         && p.membership == local.membership
                         && p.active == local.active
@@ -87,10 +88,7 @@ impl GrpcRouter {
             MemberVersion {
                 node_id: id,
                 voter: members.voter_ids().any(|v| v == id),
-                build_id: peer
-                    .as_ref()
-                    .map(|p| p.build_id.to_vec())
-                    .unwrap_or_default(),
+                max_supported_version: peer.as_ref().map_or(0, |p| p.max_supported_version),
                 version: peer.as_ref().map_or(0, |p| p.active.version),
                 activation_index: peer.map_or(0, |p| p.active.index),
                 ready,
@@ -109,14 +107,14 @@ impl GrpcRouter {
         &self,
         group: &ServedGroup,
         expected: VersionReport,
+        target_version: u32,
     ) -> Result<Activation, Status> {
         let _guard = group.upgrade_lock.lock().await;
         let check = self.inspect(group).await?;
-        let build_id = expected.build_id;
-        if check.leader.build_id == build_id && check.leader.active.build_id == build_id {
+        if check.leader.active.version == target_version {
             return Ok(check.leader.active);
         }
-        if check.leader != expected || !check.ready(build_id) {
+        if check.leader != expected || !check.ready() || !check.leader.accepts(target_version) {
             return Err(Status::failed_precondition("group changed during upgrade"));
         }
         let entry = RaftPayload::ActivateUpgrade {
@@ -124,14 +122,14 @@ impl GrpcRouter {
             membership: expected
                 .membership
                 .ok_or_else(|| Status::unavailable("not initialized"))?,
-            build_id,
+            target_version,
         };
         let write = group.raft.client_write(entry);
         if !matches!(timeout(TIMEOUT, write).await, Ok(Ok(_))) {
             return Err(Status::unknown("check GetVersions or retry"));
         }
         let active = group.sm.activation();
-        if active.build_id != build_id {
+        if active.version != target_version {
             return Err(Status::aborted("membership or activation changed"));
         }
         Ok(active)
@@ -142,7 +140,6 @@ impl GrpcRouter {
 pub(crate) struct UpgradeService {
     pub router: GrpcRouter,
     pub voters: Arc<BTreeMap<GroupId, BTreeSet<NodeId>>>,
-    pub build_id: BuildId,
 }
 
 impl UpgradeService {
@@ -161,24 +158,6 @@ impl UpgradeService {
             .collect()
             .await
     }
-
-    async fn activate(
-        &self,
-        id: GroupId,
-        leader: VersionReport,
-    ) -> Result<ActivationReply, GroupId> {
-        let mut active = leader.active;
-        if active.build_id != self.build_id {
-            let node = leader.node_id;
-            let rpc = Rpc::ActivateUpgrade(leader);
-            active = self
-                .router
-                .call(node, Lane::Orders, id, rpc, TIMEOUT * 4)
-                .await
-                .map_err(|_| id)?;
-        }
-        Ok(active.reply(id))
-    }
 }
 
 #[tonic::async_trait]
@@ -187,7 +166,7 @@ impl UpgradeAdmin for UpgradeService {
         let mut groups = BTreeMap::new();
         for (id, check) in self.inspections().await {
             let state = check.map(|c| GroupVersion {
-                ready: c.ready(self.build_id),
+                ready: c.ready(),
                 current: Some(c.leader.active.reply(id)),
                 leader_id: c.leader.node_id,
                 members: c.members,
@@ -197,13 +176,31 @@ impl UpgradeAdmin for UpgradeService {
         Ok(Response::new(Versions { groups }))
     }
 
-    async fn activate_all_groups(&self, _: Request<()>) -> Result<Response<UpgradeResult>, Status> {
+    async fn activate_all_groups(
+        &self,
+        request: Request<UpgradeRequest>,
+    ) -> Result<Response<UpgradeResult>, Status> {
+        let target_version = request.into_inner().target_version;
+        if !RULE_VERSIONS.contains(&target_version) {
+            return Err(Status::invalid_argument("unsupported target_version"));
+        }
         let mut requests = Vec::new();
         for (id, check) in self.inspections().await {
-            let Some(check) = check.filter(|c| c.ready(self.build_id)) else {
+            let Some(check) = check.filter(|c| c.ready() && c.leader.accepts(target_version))
+            else {
                 return Err(Status::failed_precondition(format!("group {id} not ready")));
             };
-            requests.push(self.activate(id, check.leader));
+            let node = check.leader.node_id;
+            let rpc = Rpc::ActivateUpgrade {
+                expected: check.leader,
+                target_version,
+            };
+            requests.push(async move {
+                let reply =
+                    self.router
+                        .call::<Activation>(node, Lane::Orders, id, rpc, TIMEOUT * 4);
+                reply.await.map(|active| active.reply(id)).map_err(|_| id)
+            });
         }
         let mut result = UpgradeResult {
             total: requests.len() as u32,

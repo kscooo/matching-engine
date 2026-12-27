@@ -245,7 +245,7 @@ async fn confirmed_orders_survive_a_power_loss_of_every_server() {
         });
         wait_until!(confirmed.lock().len() > 500);
         let active = upgrade::activate(&admin).await.unwrap();
-        assert_eq!(active.version, 2);
+        assert_eq!(active.version, upgrade::TARGET);
         let dirs = [1, 2, 3, 4, 5].map(|id| servers.dir.path().join(format!("node-{id}-market-1")));
         let stuck = dirs.each_ref().map(|dir| dir.join("wal/stuck"));
         for path in &stuck {

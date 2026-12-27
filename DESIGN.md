@@ -84,11 +84,11 @@ The project is at an early stage and uses gRPC to get features and recovery righ
 
 ### Upgrades and replay
 
-Upgrade learners and followers, transfer leadership and replace the former leader. Use the same configuration and executable on every node. Restrict `upgrade_addr` to operators. On any node, [GetVersions()](./crates/match-api/proto/upgrade.proto) lists versions, leaders and members for all configured groups. Call `ActivateAllGroups()` once. Both requests are empty.
+Restrict `upgrade_addr` to operators. Upgrade learners and followers, transfer leadership and upgrade the former leader. [GetVersions()](./crates/match-api/proto/upgrade.proto) shows each group’s active version and each member’s highest supported version. `ActivateAllGroups({target_version: 1})` targets every group. Only 1 is supported and active at startup.
 
-If any group is unready or executable hashes differ, preflight rejects the batch before activation. Otherwise groups commit independently. Retry the whole request on timeout or if `failed` lists unconfirmed groups. Each group starts at 1 and increments on applying the activation entry. Retries skip the active build. After a crash before the next snapshot, replay the WAL from the previous snapshot to recover the activation.
+Preflight rejects the batch if any group is unready, members disagree on the highest supported version, or the target is unsupported or a downgrade. Groups commit independently. Retry the same target after a timeout or if `failed` is nonempty. Groups already at the target append nothing.
 
-Switching from positional to named snapshot fields requires a fresh data directory and S3 prefix. New fields can use `Option` or explicit defaults. A missing required field fails recovery. Changes to field semantics or matching rules still need migration or the previous logic until activation.
+Matching uses the committed rule version. Snapshots store the version and activation index. Keep old rules for WAL replay from older snapshots. Use `Option` or explicit defaults for new snapshot fields. Switching from the build-based demo requires an empty data directory and a fresh S3 prefix.
 
 ### Snapshots
 

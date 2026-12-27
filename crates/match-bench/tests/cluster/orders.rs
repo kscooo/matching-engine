@@ -128,7 +128,7 @@ async fn every_node_takes_every_command_and_runs_them_in_the_order_sent() {
         let mut wanted = BTreeMap::new();
         for cmd in session(n * 1_000) {
             for (contract, book) in &mut books {
-                let result = book.execute(cmd);
+                let result = book.execute(cmd, INITIAL_VERSION);
                 let answer = (result.err(), result.unwrap_or(0), book.state.next_seq - 1);
                 wanted.insert(desk.push(*contract, cmd), Ok(answer));
             }

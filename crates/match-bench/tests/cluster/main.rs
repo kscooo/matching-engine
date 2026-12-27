@@ -28,6 +28,7 @@ use parking_lot::Mutex;
 use tempfile::{TempDir, tempdir};
 use tokio::time::{sleep, timeout};
 
+const INITIAL_VERSION: u32 = *match_core::RULE_VERSIONS.start();
 const WAIT: Duration = Duration::from_secs(8);
 const VOTERS: [NodeRole; 3] = [Voter; 3];
 const CLUSTER: [NodeRole; 4] = [Voter, Voter, Voter, SnapshotLearner];
@@ -159,7 +160,7 @@ fn replay(contract: u32, commands: &[MatchCommand]) -> Vec<MatchEvent> {
     let rules = two_books().remove(&contract).unwrap_or_default();
     let mut book = OrderBook::new(contract, rules);
     for &cmd in commands {
-        let _ = book.execute(cmd);
+        let _ = book.execute(cmd, INITIAL_VERSION);
     }
     book.state.events
 }

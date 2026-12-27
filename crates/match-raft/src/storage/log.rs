@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
+use match_core::RULE_VERSIONS;
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{EntryPayload, LogState, OptionalSend, RaftLogReader};
@@ -132,8 +133,8 @@ impl LogStore {
         }
         for entry in log.read(start, end) {
             let (version, MsgPack(entry)) = entry?.1;
-            if version == 0 {
-                return Err(invalid("unsupported WAL format"));
+            if !RULE_VERSIONS.contains(&version) {
+                return Err(invalid("unsupported matching rules in WAL"));
             }
             if let EntryPayload::Normal(RaftPayload::Batch { commands: sent, .. }) = &entry.payload
             {

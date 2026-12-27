@@ -129,7 +129,6 @@ impl GroupMetrics {
 }
 
 pub(crate) struct GroupObserver {
-    pub build_id: crate::version::BuildId,
     pub node_id: NodeId,
     pub group_id: GroupId,
     pub metrics: Arc<GroupMetrics>,

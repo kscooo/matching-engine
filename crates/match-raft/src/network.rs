@@ -74,7 +74,10 @@ pub enum Rpc {
     TransferLeader(TransferLeaderRequest<TypeConfig>),
     Versions,
     InspectUpgrade,
-    ActivateUpgrade(VersionReport),
+    ActivateUpgrade {
+        expected: VersionReport,
+        target_version: u32,
+    },
 }
 
 fn internal(error: impl ToString) -> Status {
@@ -194,7 +197,10 @@ impl RaftTransport for RaftService {
                 encode(&group.sm.version_report())
             }
             Rpc::InspectUpgrade => encode(&self.1.inspect(&group).await?),
-            Rpc::ActivateUpgrade(expected) => encode(&self.1.activate(&group, expected).await?),
+            Rpc::ActivateUpgrade {
+                expected,
+                target_version,
+            } => encode(&self.1.activate(&group, expected, target_version).await?),
             Rpc::PeerInfo => {
                 let initialized = raft.is_initialized().await.map_err(internal)?;
                 encode(&(group.identity, initialized))

@@ -291,7 +291,11 @@ impl OrderBook {
         (self.nodes, self.index) = Default::default();
     }
 
-    pub fn execute(&mut self, cmd: MatchCommand) -> Result<u32, RejectReason> {
+    pub fn execute(&mut self, cmd: MatchCommand, version: u32) -> Result<u32, RejectReason> {
+        assert!(
+            RULE_VERSIONS.contains(&version),
+            "unsupported matching rules"
+        );
         let result = self.try_execute(cmd);
         if let Err(reason) = result {
             let (MatchCommand::PlaceLimit {

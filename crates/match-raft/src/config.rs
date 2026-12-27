@@ -39,7 +39,7 @@ pub enum RaftPayload {
     ActivateUpgrade {
         expected_index: u64,
         membership: LogId,
-        build_id: crate::version::BuildId,
+        target_version: u32,
     },
 }
 

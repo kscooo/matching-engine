@@ -97,7 +97,7 @@ async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
             _ => gtc(id, Ask, 95 + (id % 5) as i64, id),
         };
         desk.push(9, cmd);
-        let _ = book.execute(cmd);
+        let _ = book.execute(cmd, INITIAL_VERSION);
     }
     desk.replies(61).await;
 
@@ -137,7 +137,7 @@ async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
             .all(|r| r.reject_reason == Some(ContractDelisted))
     );
     for cmd in late {
-        let _ = book.execute(cmd);
+        let _ = book.execute(cmd, INITIAL_VERSION);
     }
 
     for rules in [ContractRules::default(), strict()] {
@@ -160,7 +160,7 @@ async fn a_contract_is_listed_traded_delisted_and_replaced_without_a_restart() {
         (by_user(77, gtc(86, Ask, 1_015, BIG)), full),
     ] {
         let reply = desk.ask(10, cmd).await.unwrap();
-        let _ = next.execute(cmd);
+        let _ = next.execute(cmd, INITIAL_VERSION);
         assert_eq!(reply, (reason, 0, next.state.next_seq - 1));
     }
     assert_eq!(desk.ask(9, late[0]).await, Err(Failure::ContractNotListed));

@@ -1,5 +1,5 @@
-use match_api::proto::ActivationReply;
 use match_api::proto::upgrade_admin_client::UpgradeAdminClient;
+use match_api::proto::{ActivationReply, UpgradeRequest};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
@@ -7,6 +7,10 @@ use tonic::{Code, Status};
 use super::*;
 
 pub(super) type Admin = UpgradeAdminClient<Channel>;
+pub(super) const TARGET: u32 = *match_core::RULE_VERSIONS.end();
+const UPGRADE: UpgradeRequest = UpgradeRequest {
+    target_version: TARGET,
+};
 
 pub(super) async fn dial(n: &MultiRaftNode) -> Admin {
     let voters = group(n)
@@ -22,7 +26,11 @@ pub(super) async fn dial(n: &MultiRaftNode) -> Admin {
 }
 
 pub(super) async fn activate(admin: &Admin) -> Result<ActivationReply, Status> {
-    let result = admin.clone().activate_all_groups(()).await?.into_inner();
+    let result = admin
+        .clone()
+        .activate_all_groups(UPGRADE)
+        .await?
+        .into_inner();
     assert_eq!((result.total, result.success), (1, 1));
     assert!(result.failed.is_empty());
     Ok(result.activations.into_iter().next().unwrap())
@@ -41,16 +49,33 @@ pub(super) async fn ready(admin: &mut Admin) -> ActivationReply {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn upgrade_requires_every_replica_and_increments_once_across_elections() {
+async fn upgrade_requires_a_supported_target_and_is_idempotent_across_elections() {
     let (net, mq) = (Net::new(), Mq::new());
     let roles = [Voter, Voter, Voter, SnapshotLearner, MarketDataLearner];
     let nodes = net.start(roles, manual, |_| mq.clone()).await;
     let mut admin = dial(&nodes[3]).await;
     let before = timeout(WAIT, ready(&mut admin)).await.unwrap();
-    assert_eq!((before.version, before.activation_index), (1, 0));
+    assert_eq!(
+        (before.version, before.activation_index),
+        (INITIAL_VERSION, 0)
+    );
+    let reports = admin.get_versions(()).await.unwrap().into_inner();
+    assert!(
+        reports.groups[&1]
+            .members
+            .iter()
+            .all(|m| m.max_supported_version == TARGET)
+    );
     let all = groups(&nodes);
     let [old, next, _] = ring(&all).await;
     let index = all[old].applied();
+    for target_version in [0, TARGET + 1] {
+        let err = admin
+            .activate_all_groups(UpgradeRequest { target_version })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
     net.isolate(5);
     let err = activate(&admin).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
@@ -61,9 +86,13 @@ async fn upgrade_requires_every_replica_and_increments_once_across_elections() {
     let (first, second) = tokio::join!(activate(&admin), activate(&peer));
     let active = first.unwrap();
     assert_eq!(active, second.unwrap());
-    assert_eq!(active.version, before.version + 1);
-    assert_eq!(active.activation_index, index + 1);
-    assert_eq!(active.build_id.len(), 32);
+    assert_eq!(active.version, TARGET);
+    if TARGET == before.version {
+        assert_eq!(active, before);
+        assert_eq!(all[old].applied(), index);
+    } else {
+        assert_eq!(active.activation_index, index + 1);
+    }
     let trigger = all[old].raft.trigger();
     trigger.transfer_leader(all[next].node_id).await.unwrap();
     all[next].leads().await;
@@ -95,7 +124,7 @@ async fn all_groups_preflight_and_retry_after_a_remote_commit_fails() {
     net.isolate(2);
     let states = admin.get_versions(()).await.unwrap().into_inner().groups;
     assert!(states[&1].ready && !states[&7].ready);
-    let err = admin.activate_all_groups(()).await.unwrap_err();
+    let err = admin.activate_all_groups(UPGRADE).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert_eq!(group(&a).applied(), start);
     net.heal(2);
@@ -110,26 +139,34 @@ async fn all_groups_preflight_and_retry_after_a_remote_commit_fails() {
         tokio::spawn(async move { tokio::io::copy_bidirectional(&mut client, &mut peer).await });
     };
     let (first, _) = timeout(WAIT, async {
-        tokio::join!(admin.activate_all_groups(()), cut_after_probe)
+        tokio::join!(admin.activate_all_groups(UPGRADE), cut_after_probe)
     })
     .await
     .unwrap();
     let first = first.unwrap().into_inner();
     assert_eq!((first.total, first.success, first.failed), (2, 1, vec![7]));
     assert_eq!(first.activations[0].group_id, 1);
-    assert_eq!(group(&a).applied(), start + 1);
-    assert_eq!(group(&b).state_machine.activation().version, 1);
+    let end = start + u64::from(TARGET > INITIAL_VERSION);
+    assert_eq!(group(&a).applied(), end);
+    assert_eq!(
+        group(&b).state_machine.activation().version,
+        INITIAL_VERSION
+    );
 
     net.heal(2);
-    let retry = admin.activate_all_groups(()).await.unwrap().into_inner();
+    let retry = admin
+        .activate_all_groups(UPGRADE)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!((retry.total, retry.success), (2, 2));
     assert!(retry.failed.is_empty());
     assert_eq!(retry.activations[0], first.activations[0]);
-    assert_eq!(group(&a).applied(), start + 1);
+    assert_eq!(group(&a).applied(), end);
     let states = admin.get_versions(()).await.unwrap().into_inner().groups;
     assert_eq!(states[&7].leader_id, 2);
     for active in retry.activations {
-        assert_eq!(active.version, 2);
+        assert_eq!(active.version, TARGET);
         assert_eq!(states[&active.group_id].current.as_ref(), Some(&active));
     }
     stop([a, b]).await;

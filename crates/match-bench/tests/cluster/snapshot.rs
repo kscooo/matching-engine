@@ -41,7 +41,10 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     let active = upgrade::activate(&upgrade::dial(&voter).await)
         .await
         .unwrap();
-    assert!(active.activation_index > trade);
+    assert_eq!(
+        active.activation_index > trade,
+        upgrade::TARGET > INITIAL_VERSION
+    );
     learner.shutdown().await;
     let mut last = trade;
     for &cmd in &cmds[2..] {
@@ -68,8 +71,7 @@ async fn restart_after_purge(endpoint: s3::Endpoint, service: Option<Arc<Mutex<s
     assert_eq!(std::fs::read(file).unwrap(), original);
     let restored = g.state_machine.activation();
     assert_eq!(restored.index, active.activation_index);
-    assert_eq!(restored.version, 2);
-    assert_eq!(restored.build_id.as_slice(), active.build_id);
+    assert_eq!(restored.version, upgrade::TARGET);
     g.confirm(last).await;
     assert_eq!(sink.attempts.lock()[0], trade);
     assert_eq!(mq.untimed(), expected(&cmds));
@@ -457,7 +459,9 @@ async fn recovery_refuses_malformed_snapshots_even_when_their_checksum_matches()
     let cases: [(&str, Damage<'_>); 14] = [
         ("unsupported snapshot format", &|b| b[0] ^= 1),
         ("invalid snapshot activation", &|b| b[MAGIC_BYTES] = 0),
-        ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 12] = 1),
+        ("invalid snapshot activation", &|b| {
+            b[MAGIC_BYTES..MAGIC_BYTES + 4].copy_from_slice(&u32::MAX.to_le_bytes())
+        }),
         ("invalid snapshot activation", &|b| b[MAGIC_BYTES + 4] = 1),
         ("unsupported snapshot format", &|b| b.truncate(8)),
         ("wrong snapshot group", &|b| b[group_offset] ^= 1),

@@ -10,7 +10,8 @@ use futures::{Stream, TryStreamExt};
 use match_api::proto::{ContractInfo, ContractStatus};
 use match_api::{Executed, Wire};
 use match_core::{
-    BookSnapshot, ContractId, ContractRules, Depth, EventKind, OrderBook, RejectReason,
+    BookSnapshot, ContractId, ContractRules, Depth, EventKind, OrderBook, RULE_VERSIONS,
+    RejectReason,
 };
 use openraft::async_runtime::WatchReceiver;
 use openraft::entry::RaftEntry;
@@ -195,7 +196,7 @@ impl MatchStateMachine {
         let inner = self.inner.lock();
         VersionReport {
             node_id: self.observer.node_id,
-            build_id: self.observer.build_id,
+            max_supported_version: *RULE_VERSIONS.end(),
             active: inner.activation,
             membership: *inner.membership.log_id(),
             cluster: cluster_id(inner.membership.membership()),
@@ -333,20 +334,20 @@ impl MatchStateMachine {
             EntryPayload::Normal(RaftPayload::ActivateUpgrade {
                 expected_index,
                 membership,
-                build_id,
+                target_version,
             }) => {
-                let current = inner.activation;
+                if !RULE_VERSIONS.contains(&target_version) {
+                    return Err(invalid("unsupported matching rules"));
+                }
                 if inner.membership.log_id() == &Some(membership)
-                    && current.index == expected_index
-                    && current.build_id != build_id
-                    && let Some(version) = current.version.checked_add(1)
+                    && inner.activation.index == expected_index
+                    && target_version > inner.activation.version
                 {
                     inner.activation = Activation {
-                        version,
+                        version: target_version,
                         index,
-                        build_id,
                     };
-                    self.log_version.store(version, Relaxed);
+                    self.log_version.store(target_version, Relaxed);
                 }
             }
             EntryPayload::Normal(RaftPayload::AdvanceWatermark {
@@ -363,11 +364,12 @@ impl MatchStateMachine {
                 timestamp_ns,
                 commands,
             }) => {
+                let version = inner.activation.version;
                 let count = commands.len() as u64;
                 self.observer.metrics.commands_executed.add(count);
                 let run = |book: &mut OrderBook| {
                     let run = |cmd| {
-                        let result = book.execute(cmd);
+                        let result = book.execute(cmd, version);
                         respond(book, index, result)
                     };
                     commands.into_iter().map(run).collect()
