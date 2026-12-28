@@ -94,7 +94,7 @@ When `ready_addr` is configured, `GET /ready` checks all hosted groups concurren
 
 ### Snapshots
 
-A snapshot holds all order books, trading schedules and unconfirmed events through one log entry. A million orders hold the lock for 0.1 s, so only the Snapshot Learner builds snapshots, after 128 MiB of new WAL or every 5 minutes.
+A snapshot holds all order books, trading schedules and unconfirmed events through one log entry. A million orders hold the lock for 0.1 s, so only the Snapshot Learner builds snapshots. It snapshots new entries after 128 MiB of new WAL or 5 minutes. Idle groups skip the timer.
 
 1. The learner decodes the snapshot again and writes it to disk only if it equals the frozen state. Otherwise it stops the group.
 2. It uploads to `<prefix>/market-<group_id>.snapshot` in S3, conditional on the ETag, so an old snapshot cannot replace a newer one.
@@ -114,7 +114,17 @@ If a running node lags too far behind, the leader forwards its snapshot, and the
 
 The WAL library locks the directory exclusively before repairing an incomplete tail. The group holds that lock until shutdown. A failed flush can leave data in the page cache that never reached disk. Under the lock, startup rewrites and flushes the recovered segments, syncs the directory and finishes any outstanding cleanup. Failure at any step prevents startup. Startup time grows with the WAL.
 
-WAL segments are 128 MiB. Orders wait while segments are removed, normally under 0.1 s. One purge removes everything left by an S3 outage, so a 6 GiB backlog stops trading for about 1 s. During a purge the writer syncs the purge record, then removes obsolete segments and syncs the directory. The record callback can fire before removal. The group waits for the writer to finish the entire purge on a blocking thread so that even an idle group stops on failure. The server watches for shutdown and reads the cause from the final Raft metrics. A stopped group may no longer answer queries.
+### WAL cleanup
+
+Each group watches its durable snapshot position. We disable OpenRaft's automatic purge after snapshot creation and call `trigger().purge_log()` ourselves. This API ignores the retention setting, so the group reserves the last 100 entries covered by the snapshot by default. OpenRaft still handles mandatory purges during snapshot installation and recovery.
+
+WAL segments roll at 128 MiB. The group takes the last log index of every second closed segment as a batch boundary, then finishes at the retention limit. It waits for `purged` to reach each boundary and pauses 50 ms between batches so orders can proceed. One snapshot suffices to drain a backlog even if trading stops. Orders can still wait for a single batch.
+
+The writer syncs the purge record, removes obsolete segments and syncs the directory. The record callback can fire before removal. The group waits on a blocking thread for the writer to finish each batch so that even an idle group stops on failure. The server reads the cause from the final Raft metrics because a stopped group may no longer answer queries.
+
+### Roadmap for background deletion
+
+Move file deletion off the WAL writer. After the purge record is durable, hand obsolete segments to a separate worker in log order. Keep the directory lock until the worker stops. On restart, rebuild pending work from the durable purge position. A removal or directory sync failure must stop the group even without further writes. Verify this with slow deletion on the leader, a crash between the record sync and deletion, and storage failures on an idle node.
 
 ## 3. Order book
 

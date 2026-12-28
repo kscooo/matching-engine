@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use openraft::errors::Fatal;
 
-use super::orders::{dial, keep_trading, ran_once};
+use super::orders::{Desk, dial, ran_once, trade};
 use super::*;
 
 const SYNCED: &CStr = c"user.synced";
@@ -228,39 +228,81 @@ fn segments(net: &Net, id: u64) -> Vec<PathBuf> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn orders_run_once_while_a_wal_backlog_is_purged_after_an_s3_outage() {
-    const BACKLOG: usize = 48;
+async fn slow_wal_removal_on_the_leader_keeps_orders_moving_without_an_election() {
+    purge_backlog(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_voters_clear_a_wal_backlog_from_one_snapshot_after_an_s3_outage() {
+    purge_backlog(false).await;
+}
+
+async fn purge_backlog(trading: bool) {
     let (endpoint, service) = s3::mock().await;
     let (net, mq) = (Net::with(&endpoint), Mq::new());
     let small = |opts: &mut GroupOptions| {
         manual(opts);
-        opts.wal_segment_bytes = 32 << 10;
+        opts.wal_segment_bytes = 1024;
     };
     let nodes = net.start(CLUSTER, small, |_| mq.clone()).await;
-    let learner = group(&nodes[3]);
-    let client = dial(&nodes[3]).await;
-    service.lock().offline = true;
-    let (mut done, mut user) = (BTreeSet::new(), 0);
-    let mut trade = async |ms| {
-        user += 1;
-        let until = Instant::now() + Duration::from_millis(ms);
-        done.extend(keep_trading(&client, 1, user, until).await);
-    };
-    while (1..=3).any(|id| segments(&net, id).len() < BACKLOG) {
-        trade(500).await;
+    let all = groups(&nodes);
+    let leader = all[ring(&all).await[0]];
+    let learner = all[3];
+    service.lock().block_uploads = true;
+    let mut done = BTreeSet::new();
+    for batch in 0..48 {
+        let ids = (batch * 128 + 1)..=((batch + 1) * 128);
+        done.extend(ids.clone());
+        leader
+            .write_batch(1, unix_ns(), ids.map(trade).collect())
+            .await;
     }
+    leader.settle(&nodes).await;
     learner.trigger_snapshot().await;
-    wait_until!(service.lock().failed_requests > 0);
-    let backlog = [1, 2, 3].map(|id| {
-        File::create(net.file(id, "wal").join(SLOW_REMOVAL)).unwrap();
-        segments(&net, id)
-    });
-    service.lock().offline = false;
-    trade(4_000).await;
-    for old in backlog {
-        assert!(old.iter().filter(|path| path.exists()).count() <= 2);
+    wait_until!(service.lock().failed_uploads > 0);
+    let snapshot = learner.applied();
+    let target = Some(snapshot - 1);
+    let backlog = [1, 2, 3].map(|id| segments(&net, id));
+    assert!(backlog.iter().all(|old| old.len() >= 48));
+    let metrics = leader.raft.metrics();
+    let term = metrics.borrow_watched().current_term;
+    File::create(net.file(leader.node_id, "wal").join(SLOW_REMOVAL)).unwrap();
+    let mut desk = Desk::open(&dial(&nodes[3]).await).await;
+    service.lock().block_uploads = false;
+    if trading {
+        let mut slowest = Duration::ZERO;
+        let start = Instant::now();
+        while leader.purged() < target {
+            let sent = Instant::now();
+            for _ in 0..64 {
+                let id = done.len() as u64 + 1;
+                desk.push(1, trade(id));
+                done.insert(id);
+            }
+            let replies = desk.replies(64).await;
+            slowest = slowest.max(sent.elapsed());
+            assert!(replies.values().all(|r| matches!(r, Ok((None, ..)))));
+            assert!(start.elapsed() < WAIT);
+        }
+        assert!(
+            !slowest.is_zero() && slowest < Duration::from_millis(500),
+            "{slowest:?}"
+        );
+        eprintln!("slowest 64 orders during WAL purge took {slowest:?}");
+    } else {
+        wait_until!(leader.purged().is_some());
+        assert!(leader.purged() < target);
+        wait_until!(leader.purged() == target);
+        assert_eq!(leader.applied(), snapshot);
     }
-    group(&nodes[0]).settle(&nodes).await;
+    assert_eq!(builds(&nodes[3]), 1);
+    for (voter, old) in all.iter().zip(backlog) {
+        wait_until!(voter.purged() == target);
+        assert!(old.iter().filter(|path| path.exists()).count() <= 2);
+        assert_eq!(voter.raft.metrics().borrow_watched().current_term, term);
+    }
+    leader.leads().await;
+    leader.settle(&nodes).await;
     ran_once(mq.of(1), &done);
     stop(nodes).await;
 }

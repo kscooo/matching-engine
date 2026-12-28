@@ -148,7 +148,7 @@ impl GroupOptions {
             election_timeout_max: 600,
             install_snapshot_timeout: self.install_snapshot_timeout_ms,
             snapshot_policy: SnapshotPolicy::Never,
-            max_in_snapshot_log_to_keep: self.max_in_snapshot_log_to_keep,
+            max_in_snapshot_log_to_keep: u64::MAX,
             enable_elect: self.role == NodeRole::Voter,
             enable_pre_vote: Some(true),
             ..Default::default()
@@ -319,7 +319,10 @@ impl MultiRaftNode {
         let raft = MatchRaft::build(node_id, raft_config, network, log.clone(), sm.clone()).await?;
         sm.attach_metrics(raft.metrics());
 
-        let mut tasks = Vec::new();
+        let purge = log
+            .clone()
+            .purge_wal(raft.clone(), opts.max_in_snapshot_log_to_keep);
+        let mut tasks = vec![tokio::spawn(purge)];
         if let Some(sink) = downstream {
             let relay = relay(raft.clone(), relay_rx, sink, outbox.clone());
             tasks.push(tokio::spawn(relay));

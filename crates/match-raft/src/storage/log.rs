@@ -21,12 +21,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, watch};
 
 use crate::Activation;
-use crate::config::{Entry, LogId, RaftPayload, TypeConfig, Vote, cluster_id};
+use crate::config::{Entry, LogId, MatchRaft, RaftPayload, TypeConfig, Vote, cluster_id};
 use crate::invalid;
 use crate::metrics::{GroupMetrics, monotonic_ns};
 use crate::storage::snapshot::persist;
 
 const MAX_SENT_COMMANDS: usize = 1 << 16;
+const PURGE_SEGMENTS: usize = 2;
+const PURGE_PAUSE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct MsgPack<T>(T);
@@ -129,6 +131,40 @@ impl LogStore {
 
     pub async fn flush_metrics(&self) -> FlushMetrics {
         self.log.read().await.stat().flush_metrics
+    }
+
+    pub async fn purge_wal(self, raft: MatchRaft, keep: u64) {
+        let mut snapshots = raft.watch_snapshot_progress();
+        let mut seen = None;
+        while let Ok(Some(id)) = snapshots.wait_until(|s| *s > seen).await {
+            seen = Some(id);
+            let Some(end) = id.index.checked_sub(keep) else {
+                continue;
+            };
+            let chunks = self.log.read().await.stat().closed_chunks;
+            let steps = chunks
+                .iter()
+                .skip(PURGE_SEGMENTS - 1)
+                .step_by(PURGE_SEGMENTS)
+                .filter_map(|chunk| chunk.log_state.last())
+                .map(|id| id.0.index)
+                .take_while(|&index| index < end);
+            for upto in steps.chain([end]) {
+                if raft.trigger().purge_log(upto).await.is_err() {
+                    return;
+                }
+                let done = raft
+                    .wait(None)
+                    .metrics(|m| m.purged.is_some_and(|p| p.index >= upto), "WAL purge")
+                    .await;
+                if done.is_err() {
+                    return;
+                }
+                if upto < end {
+                    tokio::time::sleep(PURGE_PAUSE).await;
+                }
+            }
+        }
     }
 
     async fn read(&self, start: u64, end: u64, max_commands: usize) -> io::Result<Vec<Entry>> {
