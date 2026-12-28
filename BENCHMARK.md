@@ -1,12 +1,12 @@
-# Benchmarks · 压测
+# Benchmarks
 
-[中文说明](./BENCHMARK.zh-CN.md) · [Commands](./README.md#tests-and-benchmarks)
+[简体中文](./BENCHMARK.zh-CN.md) · [Commands](./README.md#tests-and-benchmarks)
 
-2026-12-26. Three voters on one NVMe host. Median of four 3 s runs. Peak throughput counts successful commands. Times in ms from submission to reply exclude MQ. Each gRPC contract uses one local stream.
+2026-12-26. Three voters shared one host and one NVMe drive. Throughput and latency are medians of 4 runs of 3 seconds each. TPS counts successful commands. Latency covers submission to reply, excluding MQ acknowledgments. Each contract used one local stream in the gRPC test.
 
-## Queue · 本地队列
+## Local queue
 
-| 合约/组 · Contracts/groups | 并发 · Clients | 批 · Batch | TPS | P50 | P99 | RSS |
+| Contracts / groups | Concurrency | Batch limit | TPS | P50 ms | P99 ms | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|
 | 1 / 1 | 256 | 128 | 81,612 | 2.78 | 4.55 | 0.2 GiB |
 | 1 / 1 | 8,192 | 4,096 | 962,114 | 8.16 | 10.78 | 1.1 GiB |
@@ -17,7 +17,7 @@
 
 ## gRPC
 
-| 合约/组 · Contracts/groups | 并发 · Clients | Leader TPS | P50 | P99 | Follower TPS | P50 | P99 |
+| Contracts / groups | Concurrency | Leader TPS | P50 ms | P99 ms | Follower TPS | P50 ms | P99 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 1 / 1 | 256 | 79,900 | 2.86 | 4.62 | 79,177 | 2.89 | 4.62 |
 | 1 / 1 | 8,192 | 813,831 | 10.06 | 13.21 | 782,628 | 10.26 | 12.75 |
@@ -25,17 +25,17 @@
 
 ## Recovery
 
-| 快照挂单 · Orders | 之后 · Tail | 切主 · Failover | 重启 · Restart |
+| Orders in snapshot | Orders after snapshot | Failover ms | Restart ms |
 |---:|---:|---:|---:|
 | 0 | 1,000,000 | 7.7 | 383 |
 | 1,000,000 | 640,000 | 7.4 | 606 |
 | 1,000,000 | 2,560,000 | 7.4 | 1,300 |
 
-| 挂单 · Orders | MB | 持锁 · Lock | 构建 · Build | 安装 · RPC | 追平 · Catch-up |
+| Resting orders | Snapshot MB | Lock held ms | Build ms | Install RPC ms | Voter catch-up ms |
 |---:|---:|---:|---:|---:|---:|
 | 1,000,000 | 20.2 | 101 | 282 | 194 | 396 |
 | 5,000,000 | 101.6 | 581 | 1,439 | 1,021 | 1,243 |
 
-Failover measures election to first reply. Restart includes WAL replay. On 2026-12-23, three-replica Kafka 4.4.0 and Redpanda 26.2.2 tests killed or froze the partition leader or restarted two brokers. Delivery paused 4.5–16.9 s without gaps. Matching continued.
+Failover measures time from election to first reply. Restart includes WAL replay. On 2026-12-23, we tested Kafka 4.4.0 and Redpanda 26.2.2 with 3 replicas each. Killing or freezing the partition leader or restarting 2 brokers paused delivery for 4.5–16.9 seconds. Matching continued without gaps in reports.
 
-Debian 13, Ryzen 9 9955HX, 92 GiB, ext4, Rust 1.100, jemalloc. 5% IOC, rest GTC, cancellations at depth 8 per side, no external sink.
+Debian 13, Ryzen 9 9955HX, 92 GiB, ext4, Rust 1.100, jemalloc. About 5% of new orders were IOC, the rest GTC. Each task began canceling at 8 orders per side. The load test used no external sink.

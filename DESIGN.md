@@ -2,7 +2,18 @@
 
 [简体中文](./DESIGN.zh-CN.md) · [Deployment and tests](./README.md) · [Benchmarks](./BENCHMARK.md)
 
-## Replication and routing
+## Architecture and replication
+
+```mermaid
+flowchart LR
+    A[Listing service] -->|ContractAdmin| V["3 voters, 1 leader"]
+    A -->|Schedule| G[Gateway] -->|Submit| V
+    A -->|Schedule| D[Market data service]
+    V -->|Leader sends reports| Q[(Kafka / Redpanda)]
+    V -->|Log| S[Snapshot learner] -->|Snapshot| B[(S3)] -->|Restore| V
+    V -->|Log| M[Market data learner] -->|gRPC| D
+    M -->|gRPC| U[Market maker]
+```
 
 Contracts in a group share a queue, log, delivery watermark and snapshot. Each has its own book, order IDs and sequences. Group IDs are unique. Contract ranges are disjoint and fixed. Editing configuration cannot change an existing voter set.
 
@@ -26,11 +37,11 @@ Orders over ten minutes behind the latest contract minute get `StaleOrder`. IDs 
 
 ## Listing and delisting
 
-The listing service informs matching, the gateway and market data separately. [ContractAdmin](./crates/match-api/proto/contract_admin.proto) confirms only this group's commit and application. Start `ListContract` at revision zero. Repeating a plan is safe. Rescheduling needs the `revision` from `GetContract`. Only times may change. Opening locks at open and closing locks at expiry.
+The listing service informs matching, the gateway and market data separately. [ContractAdmin](./crates/match-api/proto/contract_admin.proto) confirms only this group's commit and application. Start `ListContract` at revision 0. Retrying the same plan is safe. To reschedule, call `GetContract` and pass its `revision`. Only times may change. Opening locks at open and closing locks at expiry.
 
 The window is `[open_at_ns, close_at_ns)`, open immediately and indefinitely by default. Pending books accept subscriptions. The leader checks on enqueue and batching. Replicas recheck log time and return `ContractNotOpen` outside the window. The leader checks expiry every 100 ms, logs delistings and catches up after restart or failover. Rescheduling can invalidate a queued expiry.
 
-Expiry enters `CLOSING` until cancellation finishes. Emergency `DelistContract` also works before opening. Expect one `ContractDelisted` cancellation per resting order. Consume through the final `last_seq` at `DELISTED`. Other contracts in the group wait. Relisting or changing rules needs a new ID.
+Expiry sets `CLOSING` until all orders are canceled, then `DELISTED`. Emergency `DelistContract` also works before opening. Expect one `ContractDelisted` cancellation per resting order. Consume through the final `last_seq` to confirm the book is empty. Other contracts in the group wait. Relisting or changing rules needs a new ID.
 
 ## Order book
 
@@ -46,13 +57,15 @@ Leaders deliver [events](./crates/match-api/proto/events.proto) at least once to
 
 Use at least three replicas, `min.insync.replicas=2`, no compaction, unclean elections or Redpanda write caching. Producers enforce idempotence, `enable.gapless.guarantee=true` and `message.timeout.ms=0`.
 
-Use a nonleader for [market data](./crates/match-api/proto/market_data.proto). Call `Subscribe` before `GetDepth`, discard included deltas and replace levels with absolute totals. Zero orders remove a level. Private `SubscribeFills` starts with the cursor and includes both identities. Recover missing fills from MQ.
+Use a nonleader for [market data](./crates/match-api/proto/market_data.proto). The leader returns `UNAVAILABLE`. Call `Subscribe` before `GetDepth` and discard deltas already in the depth snapshot. Replace each level with its absolute quantity and order count. Zero orders remove a level. Internal `SubscribeFills` sends a cursor, then fills with both parties’ IDs. Recover gaps from MQ.
 
-Realign on gaps or disconnects after snapshot installation, election to leader, shutdown or a backlog of 65,536 updates. Monitor lag even on live streams. Market makers should use a dedicated Market Data Learner to avoid snapshot pauses.
+The server ends subscriptions with `ABORTED` on snapshot installation, promotion to leader, shutdown or a full backlog (default 65,536 items). Resubscribe and realign after any gap or disconnect. Losing contact with the leader may leave streams open, so monitor lag. Market makers can use a dedicated market data learner to avoid snapshot pauses.
 
 ## Upgrades and replay
 
 Upgrade followers first. Use [GetVersions](./crates/match-api/proto/upgrade.proto) to check all members and equal version ceilings. `ActivateAllGroups` commits independently per group and supports retries. Only V1 is active today. Downgrades are forbidden. Snapshots record the version and activation index. Retire rules only after the rollback window and once every group can recover entirely from post-activation snapshots and WAL.
+
+New versions must read existing [snapshots](./crates/match-raft/src/storage/snapshot.rs). The MessagePack body uses field names. Add fields with `Option` or `#[serde(default)]`. The `bincode` header is positional. Layout changes require a decoder for the old format.
 
 ### Readiness during a rollout
 

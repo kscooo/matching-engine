@@ -2,7 +2,18 @@
 
 [English](./DESIGN.md) · [部署与测试](./README.zh-CN.md) · [压测](./BENCHMARK.zh-CN.md)
 
-## 复制与分组
+## 架构与复制
+
+```mermaid
+flowchart LR
+    A[上币服务] -->|ContractAdmin| V["3 个投票节点，1 个 Leader"]
+    A -->|交易时间| G[柜台] -->|Submit| V
+    A -->|交易时间| D[行情服务]
+    V -->|Leader 投递回报| Q[(Kafka / Redpanda)]
+    V -->|日志| S[快照节点] -->|快照| B[(S3)] -->|恢复| V
+    V -->|日志| M[专用行情节点] -->|gRPC| D
+    M -->|gRPC| U[做市商]
+```
 
 每组共用队列、日志、投递水位和快照。各合约独立维护订单簿、订单号和事件序列。组号唯一，合约编号段不能重叠，启动后不能改。配置文件不能增减已有组的投票成员。
 
@@ -46,13 +57,15 @@ Leader 向同一 topic 的 0 分区至少一次投递[回报](./crates/match-api
 
 至少 3 副本，`min.insync.replicas=2`，禁止压实、落后副本选主和 Redpanda 写缓存。生产者强制幂等、`enable.gapless.guarantee=true` 和 `message.timeout.ms=0`。
 
-[行情](./crates/match-api/proto/market_data.proto) 走非 Leader 节点。先 `Subscribe`，再 `GetDepth`，丢弃全量已含的增量。价位更新给绝对量和笔数，零笔删除。内部 `SubscribeFills` 先给起点，再给含双方身份的成交，断档从 MQ 补。
+向 Leader 请求[行情](./crates/match-api/proto/market_data.proto)会收到 `UNAVAILABLE`，请改连非 Leader 节点。先 `Subscribe`，再 `GetDepth`，丢弃全量已含的增量。按推送的绝对数量和笔数覆盖价位，零笔删除。内部 `SubscribeFills` 先给起点，再推送含双方 ID 的成交，断档从 MQ 补。
 
-安装快照、升主、关闭或积压达到 65,536 条会断流。断流或跳号需重做对齐。失联未必断流，须监控落后量。做市商宜用专用 Market Data Learner，避开打快照的副本。
+安装快照、升主、关闭或积压满额（默认 65,536 条）时，服务端以 `ABORTED` 结束订阅。跳号或断流后需重新订阅并对齐。与 Leader 失联未必断流，须监控落后量。做市商可用专用行情节点，避开打快照的停顿。
 
 ## 升级与重放
 
 先备后主。运维通过 [GetVersions](./crates/match-api/proto/upgrade.proto) 核对全员就绪和版本上限，再用 `ActivateAllGroups` 逐组提交，可原样重试。当前仅支持 V1，禁止降级。快照保存版本和激活位置。回滚期结束且所有组仅凭激活后的快照和 WAL 即可恢复，才可移除旧规则。
+
+新版须能读取已有[快照](./crates/match-raft/src/storage/snapshot.rs)。MessagePack 正文按字段名编码，新增字段用 `Option` 或 `#[serde(default)]`。`bincode` 头部按位置编码，若改布局，须保留旧格式的解码逻辑。
 
 ### 滚动更新时的就绪检查
 

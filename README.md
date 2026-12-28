@@ -6,7 +6,9 @@ Rust and OpenRaft 0.10 replicate in-memory order books by contract range. Client
 
 ## Deployment
 
-Copy `match.toml` from the [sample ConfigMap](./deploy/match.yaml). Set the peer addresses, disk, Kafka and S3. All nodes share the file. Install Rust 1.100+, a C compiler and make, then start each node with its own ID.
+**Deploy only on an isolated private network.** All ports use plaintext without authentication.
+
+In the [deployment manifest](./deploy/match.yaml), copy `match.toml` from the ConfigMap. Set the peer addresses, disk, Kafka and S3. All nodes share the file. Install Rust 1.100+, a C compiler and make, then start each node with its own ID.
 
 ```sh
 cargo build --release -p match-server
@@ -15,7 +17,9 @@ cargo build --release -p match-server
 
 For Kubernetes, build with `docker build -t match-server .`, set a reachable image in the manifest, grant the service account S3 access and run `kubectl apply -f deploy/match.yaml`. Place voters 1–3 and snapshot node 4 on separate hosts with movable volumes. Check all pods before rolling one at a time in descending order. Each must [stay ready](./DESIGN.md#readiness-during-a-rollout) for 10 seconds.
 
-Ports use plaintext without authentication. Isolate the network. Reserve `match` for peer discovery and forwarding. Clients use `match-client`. Restrict optional `admin_addr` to the listing service for [ListContract](./crates/match-api/proto/contract_admin.proto). At opening, the gateway can [submit orders](./crates/match-api/proto/order_entry.proto). Operators reach the upgrade service with `kubectl port-forward match-1 7004`.
+Reserve `match` for peer discovery and forwarding. Clients use `match-client`. Restrict optional `admin_addr` to the listing service for [ListContract](./crates/match-api/proto/contract_admin.proto). Once trading opens, the gateway can call [Submit](./crates/match-api/proto/order_entry.proto). Operators reach the upgrade service with `kubectl port-forward match-1 7004`.
+
+For a dedicated feed, add a node to `nodes` with `{ id = 5, addr = "match-5.match:7000" }`. In the target `[[groups]]` entry, set `market_data_learners = [5]`. Run node 5 on a separate host (`replicas: 5` in the sample) and subscribe at `match-5.match:7002`.
 
 Groups form when all voters arrive. One failed group stops the process. Allow restarts and alert on repeated exits. **Never rejoin a voter with an empty directory.** That loses votes and acknowledged logs. Without S3 the WAL grows indefinitely.
 
