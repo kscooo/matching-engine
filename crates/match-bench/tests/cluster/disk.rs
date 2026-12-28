@@ -35,7 +35,7 @@ extern "C" fn unlink(name: *const c_char) -> c_int {
         unsafe { CStr::from_ptr(name) }.to_bytes(),
     ));
     if path.with_file_name(SLOW_REMOVAL).exists() {
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(60));
     }
     unsafe { libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, name, 0) as c_int }
 }
@@ -242,7 +242,7 @@ async fn purge_backlog(trading: bool) {
     let (net, mq) = (Net::with(&endpoint), Mq::new());
     let small = |opts: &mut GroupOptions| {
         manual(opts);
-        opts.wal_segment_bytes = 1024;
+        opts.wal_segment_bytes = 32 << 10;
     };
     let nodes = net.start(CLUSTER, small, |_| mq.clone()).await;
     let all = groups(&nodes);
@@ -250,8 +250,8 @@ async fn purge_backlog(trading: bool) {
     let learner = all[3];
     service.lock().block_uploads = true;
     let mut done = BTreeSet::new();
-    for batch in 0..48 {
-        let ids = (batch * 128 + 1)..=((batch + 1) * 128);
+    for batch in 0..16 {
+        let ids = (batch * 3072 + 1)..=((batch + 1) * 3072);
         done.extend(ids.clone());
         leader
             .write_batch(1, unix_ns(), ids.map(trade).collect())
@@ -263,7 +263,7 @@ async fn purge_backlog(trading: bool) {
     let snapshot = learner.applied();
     let target = Some(snapshot - 1);
     let backlog = [1, 2, 3].map(|id| segments(&net, id));
-    assert!(backlog.iter().all(|old| old.len() >= 48));
+    assert!(backlog.iter().all(|old| old.len() >= 16));
     let metrics = leader.raft.metrics();
     let term = metrics.borrow_watched().current_term;
     File::create(net.file(leader.node_id, "wal").join(SLOW_REMOVAL)).unwrap();
