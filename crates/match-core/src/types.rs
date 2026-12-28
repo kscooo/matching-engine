@@ -3,7 +3,8 @@ use std::ops::{Range, RangeInclusive};
 
 use serde::{Deserialize, Serialize};
 
-pub const RULE_VERSIONS: RangeInclusive<u32> = 1..=1;
+pub const FIRST_RULE_VERSION: u32 = 1;
+pub const RULE_VERSIONS: RangeInclusive<u32> = FIRST_RULE_VERSION..=FIRST_RULE_VERSION;
 
 pub type ContractId = u32;
 pub type OrderId = u64;

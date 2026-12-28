@@ -21,7 +21,7 @@ impl Default for Activation {
 impl Activation {
     pub(crate) fn follows(self, current: Self, last: Option<LogId>) -> bool {
         self == current
-            || (self.index > last.map_or(0, |id| id.index) && self.version > current.version)
+            || last.is_none_or(|id| self.index > id.index && self.version > current.version)
     }
 }
 

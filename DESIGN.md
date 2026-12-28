@@ -84,11 +84,9 @@ The project is at an early stage and uses gRPC to get features and recovery righ
 
 ### Upgrades and replay
 
-Restrict `upgrade_addr` to operators. Upgrade learners and followers, transfer leadership and upgrade the former leader. [GetVersions()](./crates/match-api/proto/upgrade.proto) shows each group’s active version and each member’s highest supported version. `ActivateAllGroups({target_version: 1})` targets every group. Only 1 is supported and active at startup.
+`upgrade_addr` is for operators only. Upgrade leaders last. `GetVersions` lists active versions and limits. `ActivateAllGroups(target_version)` requires ready members and equal limits. Only 1 is supported. No downgrades. Groups commit independently. Retry the same target.
 
-Preflight rejects the batch if any group is unready, members disagree on the highest supported version, or the target is unsupported or a downgrade. Groups commit independently. Retry the same target after a timeout or if `failed` is nonempty. Groups already at the target append nothing.
-
-Matching uses the committed rule version. Snapshots store the version and activation index. Keep old rules for WAL replay from older snapshots. Use `Option` or explicit defaults for new snapshot fields. Switching from the build-based demo requires an empty data directory and a fresh S3 prefix.
+Snapshots store version and activation index. Retire rules once rollback ends and all restores use post-activation snapshots plus WAL. Add optional fields or defaults. Old demos need a fresh directory and S3 prefix.
 
 ### Readiness during a rollout
 
