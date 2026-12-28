@@ -103,12 +103,14 @@ impl LogStore {
     pub fn open(
         dir: &Path,
         identity: &impl Serialize,
+        segment_bytes: usize,
         metrics: Arc<GroupMetrics>,
     ) -> io::Result<Self> {
         let identity = bincode::serialize(identity).map_err(io::Error::other)?;
         check_identity(dir, &identity)?;
         let mut config = Config::new(dir.join("wal").to_string_lossy());
         config.wal.flush_batch_wait = Some(Duration::ZERO);
+        config.wal.chunk_max_size = Some(segment_bytes);
         let mut log = RaftLog::<WalTypes>::open(Arc::new(config))?;
         let chunks = log.stat();
         let wal = &log.config().wal;

@@ -114,7 +114,7 @@ If a running node lags too far behind, the leader forwards its snapshot, and the
 
 The WAL library locks the directory exclusively before repairing an incomplete tail. The group holds that lock until shutdown. A failed flush can leave data in the page cache that never reached disk. Under the lock, startup rewrites and flushes the recovered segments, syncs the directory and finishes any outstanding cleanup. Failure at any step prevents startup. Startup time grows with the WAL.
 
-During a purge the writer syncs the purge record, then removes obsolete segments and syncs the directory. The record callback can fire before removal. The group waits for the writer to finish the entire purge on a blocking thread so that even an idle group stops on failure. The server watches for shutdown and reads the cause from the final Raft metrics. A stopped group may no longer answer queries.
+WAL segments are 128 MiB. Orders wait while segments are removed, normally under 0.1 s. One purge removes everything left by an S3 outage, so a 6 GiB backlog stops trading for about 1 s. During a purge the writer syncs the purge record, then removes obsolete segments and syncs the directory. The record callback can fire before removal. The group waits for the writer to finish the entire purge on a blocking thread so that even an idle group stops on failure. The server watches for shutdown and reads the cause from the final Raft metrics. A stopped group may no longer answer queries.
 
 ## 3. Order book
 

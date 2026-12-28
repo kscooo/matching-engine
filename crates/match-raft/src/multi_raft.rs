@@ -114,6 +114,7 @@ pub struct GroupOptions {
     pub install_snapshot_timeout_ms: u64,
     pub snapshot_schedule: Option<SnapshotSchedule>,
     pub max_in_snapshot_log_to_keep: u64,
+    pub wal_segment_bytes: usize,
     pub relay_config: RelayConfig,
     pub batcher_config: BatcherConfig,
     pub subscriber_backlog: usize,
@@ -131,6 +132,7 @@ impl GroupOptions {
             install_snapshot_timeout_ms: 5_000,
             snapshot_schedule: Some(SnapshotSchedule::default()),
             max_in_snapshot_log_to_keep: 100,
+            wal_segment_bytes: 128 << 20,
             relay_config: RelayConfig::default(),
             batcher_config: BatcherConfig::default(),
             subscriber_backlog: 65_536,
@@ -301,7 +303,7 @@ impl MultiRaftNode {
             role,
             &opts.contract_range,
         );
-        let mut log = LogStore::open(&dir, &identity, metrics.clone())?;
+        let mut log = LogStore::open(&dir, &identity, opts.wal_segment_bytes, metrics.clone())?;
         let (outbox, relay_rx) = Outbox::new(opts.relay_config, observer.clone());
         let sm = MatchStateMachine::new(
             observer.clone(),

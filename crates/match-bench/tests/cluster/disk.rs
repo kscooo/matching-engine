@@ -1,11 +1,15 @@
-use std::ffi::{CStr, c_int, c_long, c_void};
+use std::collections::BTreeSet;
+use std::ffi::{CStr, OsStr, c_char, c_int, c_long, c_void};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::Instant;
 
 use openraft::errors::Fatal;
 
+use super::orders::{dial, keep_trading, ran_once};
 use super::*;
 
 const SYNCED: &CStr = c"user.synced";
@@ -13,6 +17,7 @@ const FAILED: &CStr = c"user.failed";
 const PAUSE: &CStr = c"user.pause";
 const BROKEN: &str = "broken";
 const STUCK: &str = "stuck";
+const SLOW_REMOVAL: &str = "slow-removal";
 
 #[unsafe(no_mangle)]
 extern "C" fn fsync(fd: c_int) -> c_int {
@@ -25,10 +30,21 @@ extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn unlink(name: *const c_char) -> c_int {
+    let path = Path::new(OsStr::from_bytes(
+        unsafe { CStr::from_ptr(name) }.to_bytes(),
+    ));
+    if path.with_file_name(SLOW_REMOVAL).exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    unsafe { libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, name, 0) as c_int }
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn pwrite64(fd: c_int, data: *const c_void, size: usize, at: i64) -> isize {
     if mark(fd, PAUSE) == Some(1) {
         set_mark(fd, PAUSE, 2);
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         while mark(fd, PAUSE) == Some(2) && start.elapsed() < WAIT {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -201,6 +217,52 @@ async fn an_idle_learner_stops_when_a_chunk_removal_cannot_be_synced() {
     assert!(mark(wal.as_raw_fd(), FAILED).is_some());
     assert!(matches!(stopped, (1, Fatal::StorageError(_))));
     stop([learner, voter]).await;
+}
+
+fn segments(net: &Net, id: u64) -> Vec<PathBuf> {
+    let files = fs::read_dir(net.file(id, "wal")).unwrap();
+    let paths = files.map(|e| e.unwrap().path());
+    paths
+        .filter(|p| p.extension() == Some("wal".as_ref()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orders_run_once_while_a_wal_backlog_is_purged_after_an_s3_outage() {
+    const BACKLOG: usize = 48;
+    let (endpoint, service) = s3::mock().await;
+    let (net, mq) = (Net::with(&endpoint), Mq::new());
+    let small = |opts: &mut GroupOptions| {
+        manual(opts);
+        opts.wal_segment_bytes = 32 << 10;
+    };
+    let nodes = net.start(CLUSTER, small, |_| mq.clone()).await;
+    let learner = group(&nodes[3]);
+    let client = dial(&nodes[3]).await;
+    service.lock().offline = true;
+    let (mut done, mut user) = (BTreeSet::new(), 0);
+    let mut trade = async |ms| {
+        user += 1;
+        let until = Instant::now() + Duration::from_millis(ms);
+        done.extend(keep_trading(&client, 1, user, until).await);
+    };
+    while (1..=3).any(|id| segments(&net, id).len() < BACKLOG) {
+        trade(500).await;
+    }
+    learner.trigger_snapshot().await;
+    wait_until!(service.lock().failed_requests > 0);
+    let backlog = [1, 2, 3].map(|id| {
+        File::create(net.file(id, "wal").join(SLOW_REMOVAL)).unwrap();
+        segments(&net, id)
+    });
+    service.lock().offline = false;
+    trade(4_000).await;
+    for old in backlog {
+        assert!(old.iter().filter(|path| path.exists()).count() <= 2);
+    }
+    group(&nodes[0]).settle(&nodes).await;
+    ran_once(mq.of(1), &done);
+    stop(nodes).await;
 }
 
 async fn run_failed_disk(on_leader: bool) {
