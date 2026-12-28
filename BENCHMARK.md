@@ -1,49 +1,41 @@
-# Benchmark report
+# Benchmarks · 压测
 
-English | [简体中文](./BENCHMARK.zh-CN.md)
+[中文说明](./BENCHMARK.zh-CN.md) · [Commands](./README.md#tests-and-benchmarks)
 
-Measured on 2026-12-26 with three voters on one machine and the WAL synced to NVMe, 16 contracts in 4 groups process about **3.16 million successful commands per second**. The replicas share one machine and one disk and each run lasts only 3 seconds, so this is a short peak, not the sustained capacity of a real deployment.
+2026-12-26. Three voters on one NVMe host. Median of four 3 s runs. Peak throughput counts successful commands. Times in ms from submission to reply exclude MQ. Each gRPC contract uses one local stream.
 
-## Throughput and latency
+## Queue · 本地队列
 
-Time runs from submission to reply without MQ acks. Rejected commands do not count towards TPS. Each row is the median of 4 runs.
-
-| Contracts / groups | Concurrency | Batch limit | Successful TPS | P50 ms | P99 ms | Peak RSS |
+| 合约/组 · Contracts/groups | 并发 · Clients | 批 · Batch | TPS | P50 | P99 | RSS |
 |---|---:|---:|---:|---:|---:|---:|
 | 1 / 1 | 256 | 128 | 81,612 | 2.78 | 4.55 | 0.2 GiB |
 | 1 / 1 | 8,192 | 4,096 | 962,114 | 8.16 | 10.78 | 1.1 GiB |
 | 4 / 1 | 256 | 128 | 77,566 | 2.97 | 5.16 | 0.2 GiB |
 | 4 / 4 | 256 | 128 | 94,240 | 2.42 | 4.31 | 0.3 GiB |
 | 16 / 4 | 32,768 | 16,384 | 3,161,832 | 9.34 | 18.22 | 3.7 GiB |
-| 4 / 4 at a fixed 2,100/s | 256 | 128 | 2,086 | 1.30 | 2.96 | 0.2 GiB |
+| 4 / 4 @ 2,100/s | 256 | 128 | 2,086 | 1.30 | 2.96 | 0.2 GiB |
 
-The same load through the gRPC [order entry](./DESIGN.md#order-entry), one stream per contract, with the client on the same machine:
+## gRPC
 
-| Contracts / groups | Concurrency | Leader, TPS | P50 ms | P99 ms | Follower, TPS | P50 ms | P99 ms |
+| 合约/组 · Contracts/groups | 并发 · Clients | Leader TPS | P50 | P99 | Follower TPS | P50 | P99 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 1 / 1 | 256 | 79,900 | 2.86 | 4.62 | 79,177 | 2.89 | 4.62 |
 | 1 / 1 | 8,192 | 813,831 | 10.06 | 13.21 | 782,628 | 10.26 | 12.75 |
 | 16 / 4 | 32,768 | 2,353,269 | 12.68 | 21.36 | 2,103,654 | 14.35 | 24.31 |
 
-## Restart, failover and snapshots
+## Recovery
 
-A failover does not replay the WAL. Restart time grows with the WAL, which is the basis for the snapshot thresholds.
-
-| Orders in the snapshot | Orders after it | Re-election to first reply ms | Reopening the group ms |
+| 快照挂单 · Orders | 之后 · Tail | 切主 · Failover | 重启 · Restart |
 |---:|---:|---:|---:|
 | 0 | 1,000,000 | 7.7 | 383 |
 | 1,000,000 | 640,000 | 7.4 | 606 |
 | 1,000,000 | 2,560,000 | 7.4 | 1,300 |
 
-| Resting orders | Snapshot MB | Lock held ms | Build ms | Install RPC ms | Voter caught up ms |
+| 挂单 · Orders | MB | 持锁 · Lock | 构建 · Build | 安装 · RPC | 追平 · Catch-up |
 |---:|---:|---:|---:|---:|---:|
 | 1,000,000 | 20.2 | 101 | 282 | 194 | 396 |
 | 5,000,000 | 101.6 | 581 | 1,439 | 1,021 | 1,243 |
 
-## Real Kafka and Redpanda
+Failover measures election to first reply. Restart includes WAL replay. On 2026-12-23, three-replica Kafka 4.4.0 and Redpanda 26.2.2 tests killed or froze the partition leader or restarted two brokers. Delivery paused 4.5–16.9 s without gaps. Matching continued.
 
-Measured on 2026-12-23 with an earlier version of the code, Kafka 4.4.0 and Redpanda 26.2.2 on three nodes with 3 replicas. When the partition leader was killed or frozen, or two brokers were killed and restarted, delivery paused for 4.5 to 16.9 s. Matching was not affected and no scenario left a gap.
-
-## Method
-
-Debian 13, Ryzen 9 9955HX (16 cores, 32 threads), 92 GiB of memory, ext4, Rust 1.100, jemalloc. About 5% of new orders are aggressive IOC and the rest GTC. Each task fills 8 orders per side and then starts to cancel. The downstream sends nothing. The command is in the [README](./README.md#tests-and-benchmarks).
+Debian 13, Ryzen 9 9955HX, 92 GiB, ext4, Rust 1.100, jemalloc. 5% IOC, rest GTC, cancellations at depth 8 per side, no external sink.

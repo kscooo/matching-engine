@@ -1,169 +1,73 @@
-# Design
+# Matching engine design
 
-English | [简体中文](./DESIGN.zh-CN.md)
+[简体中文](./DESIGN.zh-CN.md) · [Deployment and tests](./README.md) · [Benchmarks](./BENCHMARK.md)
 
-## 1. Architecture
+## Replication and routing
 
-```mermaid
-flowchart LR
-    G["Gateway"] -->|orders over gRPC, any node| V["3 voters<br>one of them leads"]
-    A["Listing service"] -->|ContractAdmin| V
-    A -->|trading window| G
-    A -->|trading window| D["Market data service"]
-    V -->|leader delivers events| MQ[("Kafka / Redpanda")]
-    V -->|log| S["Snapshot Learner"] -->|snapshots| S3[("S3")] --> V
-    V -->|log| M["Market Data Learner"] -->|market data over gRPC| D
-    M -->|market data over gRPC| U["Internal market makers"]
-```
+Contracts in a group share a queue, log, delivery watermark and snapshot. Each has its own book, order IDs and sequences. Group IDs are unique. Contract ranges are disjoint and fixed. Editing configuration cannot change an existing voter set.
 
-- **Replication**　The log records input commands only. Every replica matches them in the same order after commit and must reach the same result. Matching therefore never reads the local clock, uses floating point, iterates over a hash map or depends on local configuration. Replicas must use the same matching rules at the same log index.
-- **Raft group**　Carries one or more contracts. They share the queue, log, watermark and snapshots, but each has its own order book, numbering and order ID space.
-- **Learners**　The Snapshot Learner builds snapshots, the Market Data Learner pushes market data. They do not vote and cannot become voters. They can share machines with voters, so three machines are enough.
-- **Gateway**　Issues `order_id` and owns authentication, funds, positions and `reduce_only`. The engine enforces trading windows, matches orders and delivers events.
-- **Network**　Nodes also talk to each other over gRPC. All ports are plaintext without authentication, so deploy only in an isolated network.
+The leader replicates commands and time. Every replica applies them in commit order. Matching uses no local clock, local configuration, floating point or hash iteration order. Events and market data share a batch timestamp that never goes backwards per contract. Sequence numbers break ties. Synchronize voter clocks. Neither learner role votes or can become a voter.
 
-### Order entry
+## Order entry
 
-The `OrderEntry` service is in [order_entry.proto](./crates/match-api/proto/order_entry.proto). The gateway only fills in `contract_id` and connects to any node that hosts the contract. A node that does not lead forwards the request.
+The gateway handles authorization, balances, positions, `reduce_only` and unique order IDs per contract. Any hosting node accepts [Submit](./crates/match-api/proto/order_entry.proto) and forwards to the leader. Each stream preserves submission order per contract. Failover may interrupt or reorder execution. Match one reply per request by `request_id`, with up to 8,192 outstanding.
 
-`Submit` is a bidirectional stream. Requests for one contract on one stream run in the order they were sent. Every request gets exactly one reply, possibly out of order and matched by `request_id`. A stream with 8,192 unanswered requests is no longer read. During a failover only some of the requests already sent may run, and their order is no longer guaranteed.
+The default group queue holds 8,192 commands. Each batch writes one entry per contract. New orders and amends expire after five seconds in the queue. The engine never retries an order automatically.
 
-| Reply | Executed | What the gateway does |
-|---|---|---|
-| `Executed` | Yes | A nonzero `reject_reason` means a business rule refused it |
-| `OUTCOME_UNKNOWN`, or no reply when the stream breaks | **Not certain** | Follow [when the outcome is unknown](#order-time-and-deduplication) |
-| `NO_LEADER`, `BUSY`, `QUEUE_TIMEOUT`, `DOWNSTREAM_LAGGING` | No | Send it again unchanged later |
-| `CONTRACT_NOT_LISTED` | No | Unknown contract, outside trading hours, delisted, or this node has yet to catch up |
-| `INVALID_REQUEST`, `FUTURE_TIMESTAMP` | No | Fix it first |
-
-Each group has one bounded queue of 8,192 commands by default, and a full queue returns `BUSY`. Every round takes the queued commands and writes one log entry per contract. New orders and amends queued for more than 5 s return `QUEUE_TIMEOUT`, cancels are exempt. The engine never retries by itself, which would reorder the commands of a user.
-
-### Listing and delisting
-
-The listing service distributes the plan from the admin console to matching, the gateway and market data independently. Matching serves [ContractAdmin](./crates/match-api/proto/contract_admin.proto) on `admin_addr`. The order port only serves `Submit`. Any node hosting the ID range can forward an admin request to the leader. Keep the Raft port private to the cluster since it also accepts forwarded requests. A successful write confirms that this Raft group has committed and applied the change. Other services acknowledge separately.
-
-- **Schedule**　`ListContract` assigns the ID to its `contract_range`. The rules carry `open_at_ns` and `close_at_ns` in Unix nanoseconds. A zero or past opening time opens immediately. Otherwise the contract is `PENDING` and subscribers can follow the empty book. The closing time is optional and must be later than both opening and the current time. Repeating the same request preserves the book.
-- **Reschedule**　Send `ListContract` again with the new times and the `revision` from `GetContract` as `expected_revision`. The opening time is fixed once trading starts, and an expired contract cannot be extended. A stale revision or any other rule change returns `ALREADY_EXISTS`.
-- **Order admission**　Trading uses `[open_at_ns, close_at_ns)`. The leader checks its own clock when an order is queued and again when it forms a batch, and answers `CONTRACT_NOT_LISTED` outside the window. Opening therefore needs no log entry, and orders cannot queue ahead of it. The batch time is replicated and every replica rechecks it. Commands outside the window get `ContractNotOpen`. Synchronize voter clocks.
-- **Scheduled delisting**　The leader checks every 100 ms and writes a delisting entry once the time has passed, even when there are no orders. The status is `CLOSING` from the closing time until the resting orders are cancelled. The entry has no effect if the contract was rescheduled first. Schedules recover from snapshots and the WAL, and a missed delisting runs after a restart or failover.
-- **Emergency stop**　`DelistContract` takes effect at once on a pending or trading contract. Both kinds of delisting cancel every resting order with reason `ContractDelisted`. Consuming through the `last_seq` read in status `DELISTED` confirms an empty book. Other contracts in the group wait for cancellation, about 0.1 s for a million orders. To relaunch or change rules, the listing service assigns a fresh ID so late orders cannot trade in the new book.
-- **Ranges are fixed**　Group IDs must be unique and ranges must not overlap. A node refuses to start when the range of an existing group has changed, so leave enough room from the start.
-
-### Delivery
-
-Delivery is **at least once**, and consumers deduplicate. All contracts go to partition 0 of one topic, which the gateway and the candle service each consume. Every replica keeps unconfirmed events, but only the leader sends them.
-
-- **Consuming**　Decode with `match_api::EventBatch::decode`, see [events.proto](./crates/match-api/proto/events.proto). Keep the largest `seq` per contract and skip anything not larger. `seq` is contiguous, and a gap means lost messages, so stop consuming and raise an alert.
-- **Merging**　A message can hold several contracts, up to 900,000 bytes. Each group has at most 5 messages in flight. A new session sends its first message alone, otherwise the first could be rejected after later ones were written, which leaves a gap.
-- **Watermark**　It reaches a log entry only after all events up to and including it are acknowledged. The replicas then release the events.
-- **Resending**　Any failed message ends the whole session, and sending restarts from the first unconfirmed message. A new leader also resends from the watermark, without matching again.
-- **Backlog**　At 1 GiB of unconfirmed events, new orders and amends return `DOWNSTREAM_LAGGING` and cancels still work. At 2 GiB the group stops applying its log.
-
-The topic needs 3 replicas, `min.insync.replicas=2`, no compaction, no unclean leader election, and write caching off on Redpanda, all checked at startup. The producer always runs with idempotence and `enable.gapless.guarantee`. `message.timeout.ms` is forced to 0, otherwise an expired message is lost while later ones are written.
-
-### Market data
-
-Book changes stay out of the MQ. Every node except the leader provides them over gRPC, and the leader answers `UNAVAILABLE`. See [market_data.proto](./crates/match-api/proto/market_data.proto).
-
-| Interface | Content |
+| Reply | Gateway action |
 |---|---|
-| `Subscribe` | Pushes public trades, and the current total and order count of each changed price. A count of 0 removes the price |
-| `GetDepth` | All prices, and `seq`, the last market data number included |
-| `SubscribeFills` | Returns the starting number `last_seq`, then pushes every later fill with both identities, numbered like the MQ events |
+| `Executed` | Applied. A nonzero `reject_reason` means business rejection |
+| `OUTCOME_UNKNOWN` or lost reply | Reconcile reports by contract and order ID through the known `last_seq`. Retry unchanged only if still needed |
+| `NO_LEADER`, `BUSY`, `QUEUE_TIMEOUT`, `DOWNSTREAM_LAGGING` | Unexecuted. Retry unchanged later |
+| `CONTRACT_NOT_LISTED` | Check the trading window, routing and replica lag |
+| `INVALID_REQUEST`, `FUTURE_TIMESTAMP` | Fix the request or clock. Unix nanoseconds may lead by at most five seconds |
 
-- **Alignment**　Each contract is numbered from 1 without gaps, the same on all nodes. Subscribe first, then pull the full book and drop changes numbered up to `seq`. Pull again on a gap.
-- **Interruptions**　A subscription ends with `ABORTED` when the node installs a snapshot, becomes leader or shuts down, or when 65,536 items wait for the client. The client then aligns again and takes missed fills from the MQ. It stays open when the node loses the leader, so monitor the lag.
-- **Fills are private**　`SubscribeFills` has no authentication, so keep it internal.
-- **Which node**　Market makers use a dedicated Market Data Learner, which a failover does not interrupt. The market data service uses any Follower. Avoid the Snapshot Learner, it pauses while it builds a snapshot.
+Orders over ten minutes behind the latest contract minute get `StaleOrder`. IDs on the book or seen in the recent ten-minute window get `DuplicateOrderId`. Rejected orders can consume IDs. Neither error establishes the original outcome.
 
-### Performance trade-offs
+## Listing and delisting
 
-The project is at an early stage and uses gRPC to get features and recovery right first. On one machine an order takes about 1.4 ms from submit to reply. The WAL sync takes about 0.8 ms of that and a one-way gRPC message only about 15 µs, so the disk path comes first, then the transport. Processes on one machine will then use shared memory, which bypasses the kernel. Traffic between machines will use UDP, with retransmission and flow control in user space. Pinned threads will poll for messages, which avoids thread wake-ups. Aeron is a ready-made implementation of this approach.
+The listing service informs matching, the gateway and market data separately. [ContractAdmin](./crates/match-api/proto/contract_admin.proto) confirms only this group's commit and application. Start `ListContract` at revision zero. Repeating a plan is safe. Rescheduling needs the `revision` from `GetContract`. Only times may change. Opening locks at open and closing locks at expiry.
 
-## 2. Storage and recovery
+The window is `[open_at_ns, close_at_ns)`, open immediately and indefinitely by default. Pending books accept subscriptions. The leader checks on enqueue and batching. Replicas recheck log time and return `ContractNotOpen` outside the window. The leader checks expiry every 100 ms, logs delistings and catches up after restart or failover. Rescheduling can invalidate a queued expiry.
 
-### Upgrades and replay
+Expiry enters `CLOSING` until cancellation finishes. Emergency `DelistContract` also works before opening. Expect one `ContractDelisted` cancellation per resting order. Consume through the final `last_seq` at `DELISTED`. Other contracts in the group wait. Relisting or changing rules needs a new ID.
 
-`upgrade_addr` is for operators only. Upgrade leaders last. `GetVersions` lists active versions and limits. `ActivateAllGroups(target_version)` requires ready members and equal limits. Only 1 is supported. No downgrades. Groups commit independently. Retry the same target.
+## Order book
 
-Snapshots store version and activation index. Retire rules once rollback ends and all restores use post-activation snapshots plus WAL. Add optional fields or defaults. Old demos need a fresh directory and S3 prefix.
+Price levels use FIFO with O(1) cancellation. Prices use `i64`, quantities `u64` and intermediates `u128`. Set [ContractRules](./crates/match-core/src/types.rs) when listing.
+
+- Market orders use IOC. Apply slippage to the best opposite price, round buys down and sells up to the tick, then take the stricter of that and `price_limit`. Reject an empty opposite side.
+- Self-trades cancel the maker and continue. FOK checks up to 1,000 makers by default. Own orders count toward the cap but provide no liquidity. The default limit of 500 resting orders per user spans both sides and allows overrides. At the cap, taking and amending still work. A partially filled GTC cancels its remainder.
+- Amend quantity includes fills. At or below filled quantity, cancel the remainder. Same-price reductions retain priority. A price change or increase rejoins at the tail and may trade. Reject a crossing PostOnly. Rejection keeps the original. Emit `OrderAmended` before trades. A delayed amend can overwrite a newer one.
+
+## Delivery and market data
+
+Leaders deliver [events](./crates/match-api/proto/events.proto) at least once to partition 0 of one topic. Use `match_api::EventBatch::decode`, deduplicate by contract and `seq`, stop and alert on gaps. Limit messages to 900,000 bytes and five in flight per group. Confirm the first alone. On failure restart the session from the contiguous confirmed watermark. At 1 GiB pending, reject new orders and amends but allow cancellation. At 2 GiB pause application.
+
+Use at least three replicas, `min.insync.replicas=2`, no compaction, unclean elections or Redpanda write caching. Producers enforce idempotence, `enable.gapless.guarantee=true` and `message.timeout.ms=0`.
+
+Use a nonleader for [market data](./crates/match-api/proto/market_data.proto). Call `Subscribe` before `GetDepth`, discard included deltas and replace levels with absolute totals. Zero orders remove a level. Private `SubscribeFills` starts with the cursor and includes both identities. Recover missing fills from MQ.
+
+Realign on gaps or disconnects after snapshot installation, election to leader, shutdown or a backlog of 65,536 updates. Monitor lag even on live streams. Market makers should use a dedicated Market Data Learner to avoid snapshot pauses.
+
+## Upgrades and replay
+
+Upgrade followers first. Use [GetVersions](./crates/match-api/proto/upgrade.proto) to check all members and equal version ceilings. `ActivateAllGroups` commits independently per group and supports retries. Only V1 is active today. Downgrades are forbidden. Snapshots record the version and activation index. Retire rules only after the rollback window and once every group can recover entirely from post-activation snapshots and WAL.
 
 ### Readiness during a rollout
 
-When `ready_addr` is configured, `GET /ready` checks all hosted groups concurrently within one second. Each group asks the current leader for a quorum-confirmed read index. The local WAL flush and state machine must both cover that position. Later writes do not move the target for this probe. The vote, leader and committed membership role must still agree. Followers and learners must have received replication from the leader within the last second. An empty node, a stopped group, a timeout or any failed check returns 503. A ready node returns 200.
+`GET /ready` checks all local groups concurrently within one second. The leader confirms a quorum via ReadIndex. Local flush and apply must reach that position. Term, vote, leader and committed role must agree. Nonleaders need replication contact within one second. Success returns 200. Empty, stopped, timed-out or failing nodes return 503.
 
-### Snapshots
+### Snapshots and restart
 
-A snapshot holds all order books, trading schedules and unconfirmed events through one log entry. A million orders hold the lock for 0.1 s, so only the Snapshot Learner builds snapshots. It snapshots new entries after 128 MiB of new WAL or 5 minutes. Idle groups skip the timer.
+Only the Snapshot Learner builds snapshots. With new entries, 128 MiB of WAL or five minutes triggers a freeze of books, schedules and pending reports. Verify by decoding before persistence. Use conditional ETag writes to S3 at `<prefix>/market-<group_id>.snapshot`. Give each cluster a dedicated prefix. Other nodes need read and bucket listing permissions. They poll every five seconds and persist after checking checksum, group, log and membership. Trading continues through S3 outages.
 
-1. The learner decodes the snapshot again and writes it to disk only if it equals the frozen state. Otherwise it stops the group.
-2. It uploads to `<prefix>/market-<group_id>.snapshot` in S3, conditional on the ETag, so an old snapshot cannot replace a newer one.
-3. The other nodes check every 5 seconds. They adopt a snapshot only if its checksum, log ID and membership match, and purge the WAL only after it is on disk.
-
-Each cluster uses its own S3 prefix. The Snapshot Learner needs read and write access, the other nodes need read access and `s3:ListBucket`. While S3 or the learner is down, matching continues but the WAL keeps growing.
-
-### Restart
-
-| Local state | Behaviour |
-|---|---|
-| Snapshot intact, or complete WAL | Recover locally |
-| Log purged, snapshot missing, damaged or too old | Fetch the latest snapshot from S3, then replay the WAL |
-| Same, but S3 is down or its snapshot does not match the WAL | Refuse to start. Resync from a healthy replica |
-
-If a running node lags too far behind, the leader forwards its snapshot, and the learner does not have to be online. Raise `install_snapshot_timeout_ms` (5,000 by default) for larger books.
-
-The WAL library locks the directory exclusively before repairing an incomplete tail. The group holds that lock until shutdown. A failed flush can leave data in the page cache that never reached disk. Under the lock, startup rewrites and flushes the recovered segments, syncs the directory and finishes any outstanding cleanup. Failure at any step prevents startup. Startup time grows with the WAL.
+Hold the WAL directory lock from recovery through shutdown. Repair incomplete tail records, rewrite and sync retained segments, sync the directory and finish prior cleanup. Fail startup on error. Replay WAL after the local snapshot. If purged history requires a missing or damaged snapshot, try a matching S3 copy, otherwise resync from a healthy replica. The leader can send snapshots at runtime. Review the five-second install timeout for large books.
 
 ### WAL cleanup
 
-Each group watches its durable snapshot position. We disable OpenRaft's automatic purge after snapshot creation and call `trigger().purge_log()` ourselves. This API ignores the retention setting, so the group reserves the last 100 entries covered by the snapshot by default. OpenRaft still handles mandatory purges during snapshot installation and recovery.
+Watch local durable snapshots. Disable automatic post-build purge and trigger `purge_log` manually, retaining the last 100 covered entries by default. OpenRaft still handles necessary purges on installation and startup. In-flight replication can defer purge.
 
-WAL segments roll at 128 MiB. The group takes the last log index of every second closed segment as a batch boundary, then finishes at the retention limit. It waits for `purged` to reach each boundary and pauses 50 ms between batches so orders can proceed. One snapshot suffices to drain a backlog even if trading stops. Orders can still wait for a single batch.
+Group closed 128 MiB segments in pairs. Wait for `purged` at each boundary, then allow 50 ms for orders between batches. One snapshot drains an idle backlog. The flush worker persists the purge record, removes files and syncs the directory. Wait for completion beyond the early flush callback and stop the group on error.
 
-The writer syncs the purge record, removes obsolete segments and syncs the directory. The record callback can fire before removal. The group waits on a blocking thread for the writer to finish each batch so that even an idle group stops on failure. The server reads the cause from the final Raft metrics because a stopped group may no longer answer queries.
-
-### Roadmap for background deletion
-
-Move file deletion off the WAL writer. After the purge record is durable, hand obsolete segments to a separate worker in log order. Keep the directory lock until the worker stops. On restart, rebuild pending work from the durable purge position. A removal or directory sync failure must stop the group even without further writes. Verify this with slow deletion on the leader, a crash between the record sync and deletion, and storage failures on an idle node.
-
-## 3. Order book
-
-Prices are `i64`, quantities `u64`, intermediate values `u128`. Orders at one price fill in FIFO order, and cancels take O(1).
-
-- **Market orders**　Run as IOC with a protection price. It comes from the best opposite price and `slippage_bps`, rounded to a tick, down for buys and up for sells, and the stricter of it and `price_limit` applies. An empty opposite side is a rejection.
-- **Self-trades**　The own resting order is cancelled and the taker continues, matched by `user_id`.
-- **FOK**　Only the first 1,000 orders within the limit price are checked. Own orders use up a place but do not count as liquidity.
-- **Open orders per user**　500 by default for both sides together, and adjustable for single users. A user at the limit can still take and amend, and a partly filled GTC order loses its remainder.
-- **Other rules**　See `ContractRules`. The defaults are loose, so set them per contract.
-
-### Amends
-
-`AmendOrder` carries the order ID, the new price and the new total quantity, which includes what is already filled.
-
-| Case | Result |
-|---|---|
-| Same price, total quantity not raised | Changed in place, keeps its place in the queue |
-| New price or larger quantity | Goes to the back of the queue at its price. It trades at once if the price crosses, or is rejected if `PostOnly` |
-| New total not above the filled quantity | The rest is cancelled, reported as `OrderCanceled` |
-
-A rejected amend leaves the order unchanged. `OrderAmended` comes first, followed by the trades it causes. Running the same amend twice adds no quantity and causes no extra trade, but a late old amend overwrites a newer one.
-
-### Order time and deduplication
-
-The gateway supplies Unix time in nanoseconds as `timestamp_ns` and keeps `order_id` unique within a contract. A retry must keep every parameter.
-
-| Case | Result |
-|---|---|
-| Timestamp more than 5 s ahead of the receiving node | `FUTURE_TIMESTAMP` |
-| Timestamp more than 10 minutes before the latest minute of the contract | `StaleOrder` |
-| Order ID still in the book or seen in the last 10 minutes | `DuplicateOrderId`, rejected orders use up their ID too |
-
-**When the outcome is unknown**, these rejections say nothing about the original order. First look up `(contract_id, order_id)` in the event stream, at least up to the `last_seq` of the response. Retry unchanged only if the order is still wanted, and never replace the timestamp or order ID.
-
-### Event time
-
-The `timestamp_ns` of events and market data is the clock of the leader when it writes the log entry. It is replicated with the log, so it is the same on all replicas and in resent messages, and candles are assigned by it. Events from one log entry share one time, and `seq` gives their order. Within a contract the time never goes back, so keep the clocks of the voters in sync.
-
-## 4. Observability
-
-`group.metrics.snapshot()` returns the histograms and counters of a group, listed in [metrics.rs](./crates/match-raft/src/metrics.rs). In production, monitor unconfirmed bytes, watermark lag, WAL growth, the recovery point and free disk space.
+Monitor [group metrics](./crates/match-raft/src/metrics.rs), watermark lag, WAL growth, free space and recovery points. If a batch still stalls orders on the target volume, evaluate a separate deletion worker in `chunked-wal`. Preserve restart cleanup, lock lifetime and failure reporting.
