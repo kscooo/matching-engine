@@ -1,0 +1,108 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::{Result, bail, ensure};
+use bytes::Bytes;
+use match_core::MatchEvent;
+use reqwest::{Client, Response, StatusCode};
+use serde::Deserialize;
+
+use crate::ledger::Shard;
+
+type Cursors = BTreeMap<u32, u64>;
+
+pub fn check(at: &mut Cursors, events: &[MatchEvent]) -> Result<()> {
+    advance(at, events).map(|_| ())
+}
+
+fn advance(at: &mut Cursors, events: &[MatchEvent]) -> Result<bool> {
+    let mut missing = false;
+    for e in events {
+        let last = at.entry(e.contract_id).or_default();
+        if e.seq == 0 || e.seq > last.saturating_add(1) {
+            tracing::error!(
+                contract = e.contract_id,
+                after = *last,
+                received = e.seq,
+                "matching report gap"
+            );
+            bail!(
+                "report gap for contract {} after {}, received {}",
+                e.contract_id,
+                last,
+                e.seq
+            );
+        }
+        if e.seq > *last {
+            missing = true;
+            *last = e.seq;
+        }
+    }
+    Ok(missing)
+}
+
+#[derive(Deserialize)]
+struct Status {
+    shards: Shard,
+    reports: Cursors,
+}
+
+pub struct Settlement {
+    client: Client,
+    peers: Vec<SocketAddr>,
+    shards: Shard,
+}
+
+impl Settlement {
+    pub fn new(peers: Vec<SocketAddr>, shards: Shard) -> Result<Self> {
+        ensure!(shards > 0 && !peers.is_empty(), "empty topology");
+        Ok(Self {
+            client: Client::builder().timeout(Duration::from_secs(30)).build()?,
+            peers,
+            shards,
+        })
+    }
+
+    async fn request(&self, id: Shard, batch: Option<&Bytes>) -> Result<Response> {
+        for delay in [0, 50, 250, 750] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            for addr in &self.peers {
+                let req = match batch {
+                    Some(body) => self
+                        .client
+                        .post(format!("http://{addr}/reports/{id}"))
+                        .body(body.clone()),
+                    None => self
+                        .client
+                        .get(format!("http://{addr}/status/{id}?consistent=true"))
+                        .timeout(Duration::from_secs(2)),
+                };
+                let Ok(r) = req.send().await else { continue };
+                if r.status().is_success() {
+                    return Ok(r);
+                }
+                if batch.is_some() && r.status() != StatusCode::SERVICE_UNAVAILABLE {
+                    bail!("shard {id}: {}", r.text().await?);
+                }
+            }
+        }
+        bail!("shard {id} unavailable, leave offset uncommitted")
+    }
+
+    pub async fn deliver(&self, body: Bytes) -> Result<()> {
+        let events = match_api::EventBatch::decode(&body)?.events;
+        let mut needed = Vec::new();
+        for id in 0..self.shards {
+            let mut status: Status = self.request(id, None).await?.json().await?;
+            ensure!(status.shards == self.shards, "wrong topology");
+            if advance(&mut status.reports, &events)? {
+                needed.push(id);
+            }
+        }
+        for id in needed {
+            self.request(id, Some(&body)).await?;
+        }
+        Ok(())
+    }
+}

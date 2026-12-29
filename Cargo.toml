@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/price-api",
+    "crates/counter-margin",
+    "crates/counter-server",
+    "crates/private-gateway",
     "crates/match-core",
     "crates/match-api",
     "crates/match-raft",
