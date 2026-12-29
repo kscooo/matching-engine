@@ -1,0 +1,9 @@
+grace_ms = 5000
+
+[history]
+postgres = "postgres://127.0.0.1:5432/market"
+brokers = "127.0.0.1:9092"
+events = "match-events"
+prices = "perp-prices"
+partitions = 1
+group = "perp-bar-writer"

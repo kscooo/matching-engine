@@ -26,26 +26,18 @@ const MAX_IN_FLIGHT: usize = 8192;
 type Reply = Result<OrderReply, Status>;
 type Client = OrderEntryClient<Channel>;
 
-struct Slot {
-    request_id: u64,
-    permit: OwnedPermit<Reply>,
-}
+type Permit = OwnedPermit<Reply>;
 
-impl Slot {
-    fn reply(self, result: Result<Executed, Failure>) {
-        let result = Some(match result {
-            Ok(executed) => Outcome::Executed(executed.encode()),
-            Err(failure) => Outcome::Failed(failure.into()),
-        });
-        self.permit.send(Ok(OrderReply {
-            request_id: self.request_id,
-            result,
-        }));
-    }
+fn reply(permit: Permit, request_id: u64, result: Result<Executed, Failure>) {
+    let result = Some(match result {
+        Ok(executed) => Outcome::Executed(executed.encode()),
+        Err(failure) => Outcome::Failed(failure.into()),
+    });
+    permit.send(Ok(OrderReply { request_id, result }));
 }
 
 struct Waiting {
-    slot: Slot,
+    permit: Permit,
     sent: bool,
 }
 
@@ -67,16 +59,19 @@ impl Link {
         }
     }
 
-    fn send(&self, request: OrderRequest, slot: Slot) -> Result<(), Slot> {
+    fn send(&self, request: OrderRequest, permit: Permit) -> Result<(), Permit> {
         let mut unanswered = self.unanswered.lock();
         let Some(unanswered) = &mut *unanswered else {
-            return Err(slot);
+            return Err(permit);
         };
         match unanswered.entry(request.request_id) {
-            Entry::Occupied(_) => slot.reply(Err(Failure::InvalidRequest)),
-            Entry::Vacant(_) if self.requests.send(request).is_err() => return Err(slot),
+            Entry::Occupied(_) => reply(permit, request.request_id, Err(Failure::InvalidRequest)),
+            Entry::Vacant(_) if self.requests.send(request).is_err() => return Err(permit),
             Entry::Vacant(entry) => {
-                entry.insert(Waiting { slot, sent: false });
+                entry.insert(Waiting {
+                    permit,
+                    sent: false,
+                });
             }
         }
         Ok(())
@@ -103,16 +98,17 @@ async fn forward(
                 .as_mut()
                 .and_then(|u| u.remove(&reply.request_id));
             if let Some(request) = request {
-                request.slot.permit.send(Ok(reply));
+                request.permit.send(Ok(reply));
             }
         }
     }
     let unanswered = unanswered.lock().take();
-    for request in unanswered.into_iter().flat_map(HashMap::into_values) {
-        request.slot.reply(Err(match request.sent {
+    for (id, request) in unanswered.into_iter().flatten() {
+        let failure = match request.sent {
             true => Failure::OutcomeUnknown,
             false => Failure::NoLeader,
-        }));
+        };
+        reply(request.permit, id, Err(failure));
     }
 }
 
@@ -151,20 +147,19 @@ impl OrderEntryService {
                         break;
                     };
                     let request_id = request.request_id;
-                    let slot = Slot { request_id, permit };
                     match self.enqueue(&request) {
-                        Ok(Leader::Here(result)) => running.push(result.map(|r| slot.reply(r))),
+                        Ok(Leader::Here(result)) => running.push(result.map(move |r| reply(permit, request_id, r))),
                         Ok(Leader::There(id, client)) => {
                             let open = || Link::open(client.clone());
                             let link = links.entry(id).or_insert_with(open);
-                            if let Err(slot) = link.send(request, slot) {
+                            if let Err(permit) = link.send(request, permit) {
                                 *link = open();
-                                if let Err(slot) = link.send(request, slot) {
-                                    slot.reply(Err(Failure::NoLeader));
+                                if let Err(permit) = link.send(request, permit) {
+                                    reply(permit, request_id, Err(Failure::NoLeader));
                                 }
                             }
                         }
-                        Err(failure) => slot.reply(Err(failure)),
+                        Err(failure) => reply(permit, request_id, Err(failure)),
                     }
                 }
                 Some(()) = running.next() => {}

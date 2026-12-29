@@ -1,0 +1,18 @@
+http = "127.0.0.1:8500"
+grpc = "127.0.0.1:8501"
+prices = ["http://127.0.0.1:8510", "http://127.0.0.1:8511"]
+price_ttl_ms = 1500
+
+[[instruments]]
+contract_id = 1
+learners = ["http://market-learner-a:7002", "http://market-learner-b:7002"]
+admins = ["http://match-1:7003", "http://match-2:7003"]
+push = true
+
+[history]
+postgres = "postgres://127.0.0.1:5432/market"
+brokers = "127.0.0.1:9092"
+events = "match-events"
+prices = "perp-prices"
+partitions = 1
+group = "market-reader"

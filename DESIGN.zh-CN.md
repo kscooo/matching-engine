@@ -1,6 +1,16 @@
 # 撮合引擎设计
 
-[English](./DESIGN.md) · [部署与测试](./README.zh-CN.md) · [压测](./BENCHMARK.zh-CN.md)
+[English](./DESIGN.md) · [部署](./README.zh-CN.md) · [压测](./BENCHMARK.zh-CN.md)
+
+## USDT 线性永续链路
+
+[柜台](crates/counter-server/DESIGN.zh-CN.md)按用户分片，对受理、冻结和结算负责。[保证金](crates/counter-margin/DESIGN.zh-CN.md)由柜台和[扫描副本](crates/risk-engine/DESIGN.zh-CN.md)共用。二者独立订阅[价格流](crates/price-api/DESIGN.zh-CN.md)。[价格服务](crates/price-service/DESIGN.zh-CN.md)用现货指数与本地盘口计算标记。价格不足时暂停风险增加与新的强平触发，既有回报继续入账。
+
+[行情](crates/market-service/DESIGN.zh-CN.md)从 Learner 恢复快照与增量。[聚合规则](crates/market-core/DESIGN.zh-CN.md)同时供实时查询和[异步落库](crates/bar-writer/DESIGN.zh-CN.md)使用。[公推](crates/public-gateway/DESIGN.zh-CN.md)只发布公开数据。[私推](crates/private-gateway/DESIGN.zh-CN.md)按授权用户传递账户变化。接管和[自动减仓](crates/adl-service/DESIGN.zh-CN.md)属于内部账务，不写入公开成交。
+
+柜台结算与 ADL 中继均禁用自动提交、自动存储位点和自动建主题。收到 Kafka 分区暂不可见错误时等待元数据传播，首次错误后持续报错达到 30 秒则退出。其他错误直接上报。结算消费组在唯一的分区可见前加入时，可能没有报错却拿到空分配。结算进程默认每秒刷新主题元数据，分区可见后重新分配。显式配置的 `topic.metadata.refresh.interval.ms` 优先。只有业务完成后才请求提交位点。分片应用位置、撮合事件号、深度更新号、价格任期与 Kafka 位点分别验证。
+
+结算进程每两秒检查一次本地分配。遇到空分配时查询消费组，协调器确认组已稳定、只有一个成员且本地复查仍为空时，退出再订阅。这可以修复建分区期间各 broker 元数据不一致导致的空分配，多成员组中的待机进程不会触发这一操作。恢复需要查询消费组的权限。查询失败时记录错误并继续消费。该操作不推进位点。
 
 ## 架构与复制
 
@@ -34,6 +44,12 @@ Leader 复制输入指令及时间。各副本按提交顺序执行，撮合不�
 | `INVALID_REQUEST`、`FUTURE_TIMESTAMP` | 修正请求或时钟。新单 Unix 纳秒时间最多超前 5 秒 |
 
 订单时间比合约最新分钟早超过 10 分钟返回 `StaleOrder`。簿上或最近 10 分钟内出现的订单号返回 `DuplicateOrderId`，业务拒绝也可能占号。两种拒绝都不能说明原单结果。
+
+### 线性永续委托
+
+USDT 本位线性永续的客户订单号、仓位约束、手续费和结算由柜台负责。撮合使用合约规定的整数价格和数量单位，报价精度和每手乘数由合约规格确定。订单流以 `request_id` 配对应答。每条转发链路只在待答映射的键上保存该编号，另记请求是否可能已发出，以便断流时区分结果未知和确定未发送。
+
+[Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint)、[Bybit](https://bybit-exchange.github.io/docs/v5/order/create-order)、[OKX](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order) 与 [Binance](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade) 对客户订单号的格式与唯一性约束各异。客户订单号、撮合订单号和流内请求号各有作用域。市价保护取对侧最优报价为基准，按更严格的保护价执行 IOC。与 [OKX 的改量口径](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-amend-order)一致，新总量含已成交部分。本系统同价减量保序，改单拒绝保留原单。
 
 ## 上币与下币
 

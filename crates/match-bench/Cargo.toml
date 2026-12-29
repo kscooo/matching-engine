@@ -23,17 +23,3 @@ tempfile.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 tracing-subscriber.workspace = true
-
-[dev-dependencies]
-axum.workspace = true
-bincode.workspace = true
-bytes.workspace = true
-match-server.workspace = true
-object_store.workspace = true
-openraft.workspace = true
-rdkafka.workspace = true
-rmp-serde.workspace = true
-serde.workspace = true
-sha2.workspace = true
-toml.workspace = true
-zstd.workspace = true

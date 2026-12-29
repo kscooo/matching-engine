@@ -1,6 +1,6 @@
 # 压测报告
 
-[English](./BENCHMARK.md) · [复现命令](./README.zh-CN.md#测试和压测)
+[English](./BENCHMARK.md) · [复现命令](./README.zh-CN.md#压测)
 
 2026-12-26，三个投票节点共用一台机器和一块 NVMe 盘。吞吐和延迟取 4 轮中位数，每轮 3 秒。TPS 只计成功指令。延迟从提交算到回包，不含 MQ 确认。gRPC 测试每合约一条本机流。
 

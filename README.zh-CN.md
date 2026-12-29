@@ -23,15 +23,32 @@ Kubernetes 使用 `docker build -t match-server .` 构建镜像。把可拉取�
 
 投票节点到齐后自动建组。任一组异常停止会退出整个进程，可自动重启并对反复失败告警。**勿清空投票节点目录后重新加入**，否则会丢失投票和已确认的日志。没有 S3 时 WAL 会持续增长。
 
-## 测试和压测
+## USDT 本位线性永续服务
 
-`TMPDIR` 指向真实磁盘。限制并发，避免同时打开过多文件。默认包含模拟 S3、Kafka 和百万挂单快照。Linux 还注入刷盘失败并截掉未同步数据来模拟断电。
+`cargo build --locked --release --workspace --bins` 构建所有产品。镜像默认启动撮合，其他服务用 `--entrypoint` 选择。每条命令由独立进程管理器运行。外部入口必须提供 TLS、身份绑定、授权和限流。只向可信的服务网络开放内部接口。
+
+1. 配置撮合及两个行情 Learner。创建单分区 `match-events`、与价格配置相同分区数的 `perp-prices`，以及按用户分片划分的 `perp-adl`。部署 etcd 和 PostgreSQL。通过管理接口上币。
+2. 为下列进程分别复制各自 `crates/<服务名>/example.toml`。替换数据库、行情源、集群和监听地址。第二个价格进程改用 8511，两者共享选举前缀和价格主题。
+3. 参照[柜台](crates/counter-server/DESIGN.md#deployment)、[风控和中继](crates/adl-service/DESIGN.md#deployment)及[私有网关](crates/private-gateway/DESIGN.md#configuration)准备 JSON。为三个投票节点和两个扫描副本配置相同的 risk 对象，替换所有示例令牌。启动归档、柜台、结算、选人、中继与私有网关。首次建组只对一个投票节点使用一次 `--bootstrap`。确认行情已同步、两路以上报价有效再开放交易。
 
 ```sh
-cargo test --locked -p match-bench -- --test-threads=4
-cargo run --release -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
-MATCH_E2E_CHAOS_ROUNDS=100 cargo test --release -p match-bench --test cluster random_faults
-MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 cargo test --release -p match-bench --test cluster wal_tail -- --nocapture
+target/release/bar-writer writer.toml
+target/release/market-service market.toml
+target/release/price-service price-a.toml
+target/release/price-service price-b.toml
+target/release/public-gateway public.toml
 ```
 
-可选环境为 [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html)（建桶 `matching-e2e`，设 `MATCH_E2E_MOTO_PORT`），或至少三个测试 broker（设 `MATCH_E2E_KAFKA_BROKERS`，运行 `cargo test -p match-bench --test cluster real_cluster -- --ignored`）。
+容器运行行情服务的示例
+
+```sh
+docker run --rm --network host --entrypoint market-service -v "$PWD/market.toml:/config.toml:ro" match-server /config.toml
+```
+
+## 压测
+
+将 `TMPDIR` 指向真实磁盘。压测工具启动三个本地投票节点，以 JSON 输出吞吐、延迟、资源开销和各组指标。`--entry` 可选 `queue`（本地队列）、`leader`（gRPC 直连）或 `follower`（gRPC 转发）。
+
+```sh
+cargo run --release --locked -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
+```

@@ -1,3 +1,9 @@
-.git
-target
-bench_results
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/*/*
+!crates/*/Cargo.toml
+!crates/*/build.rs
+!crates/*/proto
+!crates/*/src

@@ -1,0 +1,33 @@
+[package]
+name = "counter-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+risk-engine = { path = "../risk-engine" }
+adl-service = { path = "../adl-service" }
+counter-margin = { path = "../counter-margin" }
+anyhow.workspace = true
+axum = { workspace = true, features = ["ws", "json", "query"] }
+bytes = { workspace = true, features = ["serde"] }
+futures.workspace = true
+match-api.workspace = true
+match-core.workspace = true
+openraft.workspace = true
+parking_lot.workspace = true
+price-api = { path = "../price-api" }
+raft-log.workspace = true
+rdkafka.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rmp-serde.workspace = true
+rusqlite = { version = "0.40", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

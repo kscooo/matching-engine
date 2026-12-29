@@ -1,0 +1,9 @@
+bind = "127.0.0.1:8520"
+capacity = 4096
+web_ms = 75
+prices = ["http://127.0.0.1:8510", "http://127.0.0.1:8511"]
+price_ttl_ms = 1500
+
+[[instruments]]
+contract_id = 1
+market = "ws://127.0.0.1:8500"

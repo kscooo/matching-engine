@@ -23,15 +23,32 @@ For a dedicated feed, add a node to `nodes` with `{ id = 5, addr = "match-5.matc
 
 Groups form when all voters arrive. One failed group stops the process. Allow restarts and alert on repeated exits. **Never rejoin a voter with an empty directory.** That loses votes and acknowledged logs. Without S3 the WAL grows indefinitely.
 
-## Tests and benchmarks
+## USDT linear perpetual services
 
-Use a real disk for `TMPDIR`. Limit concurrency to stay within the open file budget. Tests include mock S3 and Kafka and a million-order snapshot. Linux also injects sync failures and truncates unsynced data to simulate power loss.
+Build every executable with `cargo build --locked --release --workspace --bins`. The image defaults to matching. Use `--entrypoint` for other services. Supervise each process separately. Terminate TLS, bind identity, authorize requests and rate limit at ingress. Restrict internal endpoints to trusted networks.
+
+1. Configure matching and two market data learners. Create a single-partition `match-events` topic, `perp-prices` with the configured partition count and `perp-adl` with one partition per user shard. Provision etcd and PostgreSQL. List the contract through the admin service.
+2. Copy each service's `crates/<service>/example.toml` to the files below. Set the database, feeds, cluster and listen addresses. Bind the second price publisher to 8511 with the same election prefix and price topic.
+3. Prepare JSON using the [counter](crates/counter-server/DESIGN.md#deployment), [risk and relay](crates/adl-service/DESIGN.md#deployment) and [private gateway](crates/private-gateway/DESIGN.md#configuration) templates. Add the same risk object to three voters and two scanners. Replace all example tokens. Start archive, counter, settlement, ADL selection, relay and private gateway. Bootstrap one voter once. Verify synchronized books and at least two fresh sources before opening trading.
 
 ```sh
-cargo test --locked -p match-bench -- --test-threads=4
-cargo run --release -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
-MATCH_E2E_CHAOS_ROUNDS=100 cargo test --release -p match-bench --test cluster random_faults
-MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 cargo test --release -p match-bench --test cluster wal_tail -- --nocapture
+target/release/bar-writer writer.toml
+target/release/market-service market.toml
+target/release/price-service price-a.toml
+target/release/price-service price-b.toml
+target/release/public-gateway public.toml
 ```
 
-For [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html), create bucket `matching-e2e` and set `MATCH_E2E_MOTO_PORT`. For three or more test brokers, set `MATCH_E2E_KAFKA_BROKERS` and run `cargo test -p match-bench --test cluster real_cluster -- --ignored`.
+Running the market service in a container
+
+```sh
+docker run --rm --network host --entrypoint market-service -v "$PWD/market.toml:/config.toml:ro" match-server /config.toml
+```
+
+## Benchmarks
+
+Use a real disk for `TMPDIR`. The CLI starts three local voters and reports throughput, latency, resource use and per-group metrics as JSON. Choose `--entry queue`, `leader` or `follower` to measure the local queue, direct gRPC or forwarding.
+
+```sh
+cargo run --release --locked -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
+```

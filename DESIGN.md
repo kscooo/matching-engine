@@ -1,6 +1,16 @@
 # Matching engine design
 
-[简体中文](./DESIGN.zh-CN.md) · [Deployment and tests](./README.md) · [Benchmarks](./BENCHMARK.md)
+[简体中文](./DESIGN.zh-CN.md) · [Deployment](./README.md) · [Benchmarks](./BENCHMARK.md)
+
+## USDT linear perpetual flow
+
+The [counter](crates/counter-server/DESIGN.md) owns admission, holds and settlement by user shard. Voters and [risk scanners](crates/risk-engine/DESIGN.md) share [margin arithmetic](crates/counter-margin/DESIGN.md) and subscribe independently to the [price stream](crates/price-api/DESIGN.md). The [publisher](crates/price-service/DESIGN.md) derives a mark from the spot index and local book. Insufficient prices suspend new exposure and liquidation triggers while committed executions continue to settle.
+
+The [market service](crates/market-service/DESIGN.md) recovers snapshots and updates from learners. Live queries and the [asynchronous writer](crates/bar-writer/DESIGN.md) use the same [aggregation rules](crates/market-core/DESIGN.md). The [public gateway](crates/public-gateway/DESIGN.md) distributes market data. The [private gateway](crates/private-gateway/DESIGN.md) routes account changes by authenticated user. Takeover and [ADL](crates/adl-service/DESIGN.md) are ledger transfers and produce no public trades.
+
+Settlement and the ADL relay disable automatic topic creation, offset storage and commits. They retry Kafka unknown-topic or partition errors during metadata propagation and exit on repeated errors after 30 seconds. Other receive errors propagate immediately. A settlement group may join before its only partition is visible and receive an empty assignment without an error. By default the settlement consumer refreshes topic metadata every second so it can take that partition once available. An explicit `topic.metadata.refresh.interval.ms` takes precedence. Commits follow business completion. Shard indexes, execution sequences, book updates, publisher epochs and Kafka offsets each have their own scope.
+
+On an empty local assignment the settlement process inspects its group every two seconds. If the coordinator reports one member in a stable group and the assignment is still empty, the process leaves and subscribes again. This repairs an empty assignment made while brokers disagreed about the new partition. A standby in a multi-member group does not trigger this repair. Permit group description for recovery. If inspection fails, the consumer logs the error and continues polling. This operation never advances an offset.
 
 ## Architecture and replication
 
@@ -34,6 +44,12 @@ The default group queue holds 8,192 commands. Each batch writes one entry per co
 | `INVALID_REQUEST`, `FUTURE_TIMESTAMP` | Fix the request or clock. Unix nanoseconds may lead by at most five seconds |
 
 Orders over ten minutes behind the latest contract minute get `StaleOrder`. IDs on the book or seen in the recent ten-minute window get `DuplicateOrderId`. Rejected orders can consume IDs. Neither error establishes the original outcome.
+
+### Linear perpetual orders
+
+For USDT linear perpetuals, the account service owns client order references, position checks, fees and settlement. The matching protocol uses integer price and quantity units per contract. The contract specification supplies the quote scale and lot multiplier. The order stream pairs replies by `request_id`. A forwarding link keeps this ID once, as the key of its pending requests. It tracks whether a request may have left the link so a disconnect can distinguish an unknown outcome from a request that never went out.
+
+Client reference rules differ across [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint), [Bybit](https://bybit-exchange.github.io/docs/v5/order/create-order), [OKX](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order) and [Binance](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade). Keep those references separate from the engine order ID and the stream request ID. Market protection takes the best opposing quote as its reference and bounds the IOC with the tighter protection price. An [OKX-style total quantity](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-amend-order) includes prior fills. Our book keeps queue priority on a same-price reduction. A rejected amendment leaves the original order live.
 
 ## Listing and delisting
 

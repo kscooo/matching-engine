@@ -1,6 +1,17 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/adl-service",
+    "crates/bar-writer",
+    "crates/counter-margin",
+    "crates/counter-server",
+    "crates/market-core",
+    "crates/market-service",
+    "crates/price-api",
+    "crates/price-service",
+    "crates/private-gateway",
+    "crates/public-gateway",
+    "crates/risk-engine",
     "crates/match-core",
     "crates/match-api",
     "crates/match-raft",
@@ -53,7 +64,6 @@ zstd = { version = "0.14", default-features = false }
 match-core = { path = "crates/match-core" }
 match-api = { path = "crates/match-api" }
 match-raft = { path = "crates/match-raft" }
-match-server = { path = "crates/match-server" }
 
 [profile.dev.package.sha2]
 opt-level = 3

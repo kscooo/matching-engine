@@ -1,0 +1,21 @@
+bind = "127.0.0.1:8510"
+etcd = "http://127.0.0.1:2379"
+prefix = "/perp/price"
+brokers = "127.0.0.1:9092"
+topic = "perp-prices"
+partitions = 1
+history_per_second = 100
+sample_ms = 500
+
+[[instruments]]
+contract_id = 1
+local = "http://127.0.0.1:8501"
+min_sources = 2
+outlier_bps = 100
+basis_limit_bps = 100
+window = 30
+sources = [
+    { name = "binance", format = "binance_trades", url = "https://api.binance.com/api/v3/trades?symbol=BTCUSDT&limit=1", weight = 2, numerator = 1, denominator = 1, max_age_ms = 3000 },
+    { name = "okx", format = "okx_trades", url = "https://www.okx.com/api/v5/market/trades?instId=BTC-USDT&limit=1", weight = 2, numerator = 1, denominator = 1, max_age_ms = 3000 },
+    { name = "feed", format = "integer", url = "http://independent-feed:8080/btc-usdt", weight = 1, numerator = 1, denominator = 1, max_age_ms = 2000 },
+]

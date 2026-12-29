@@ -1,0 +1,42 @@
+syntax = "proto3";
+package cex.prices.v1;
+
+message Instrument {
+  uint32 contract_id = 1;
+}
+
+message LocalQuote {
+  uint32 contract_id = 1;
+  uint64 update_seq = 2;
+  uint64 timestamp_ns = 3;
+  optional sint64 bid = 4;
+  optional sint64 ask = 5;
+  optional sint64 last = 6;
+  optional uint64 last_trade_ns = 7;
+  bool ready = 8;
+}
+
+enum PriceStatus {
+  PRICE_STATUS_UNSPECIFIED = 0;
+  PRICE_STATUS_LIVE = 1;
+  PRICE_STATUS_DEGRADED = 2;
+}
+
+message Price {
+  uint32 contract_id = 1;
+  uint64 epoch = 2;
+  uint64 seq = 3;
+  uint64 timestamp_ns = 4;
+  optional sint64 index_price = 5;
+  optional sint64 mark_price = 6;
+  PriceStatus status = 7;
+  uint32 valid_sources = 8;
+}
+
+service LocalMarket {
+  rpc Watch(Instrument) returns (stream LocalQuote);
+}
+
+service Prices {
+  rpc Watch(Instrument) returns (stream Price);
+}
