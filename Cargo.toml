@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/price-api",
+    "crates/price-service",
+    "crates/market-core",
+    "crates/market-service",
     "crates/counter-margin",
     "crates/counter-server",
     "crates/private-gateway",
