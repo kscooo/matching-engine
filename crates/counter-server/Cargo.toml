@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+risk-engine = { path = "../risk-engine" }
+adl-service = { path = "../adl-service" }
 counter-margin = { path = "../counter-margin" }
 anyhow.workspace = true
 axum = { workspace = true, features = ["ws", "json", "query"] }

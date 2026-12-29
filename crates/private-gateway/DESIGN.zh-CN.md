@@ -2,6 +2,8 @@
 
 [English](DESIGN.md) · [柜台协议与四家交易所的字段映射](../counter-server/DESIGN.zh-CN.md)
 
+启用 `risk` 后采用[逐仓与全仓风险规则](../risk-engine/DESIGN.zh-CN.md)及[跨片 ADL](../adl-service/DESIGN.zh-CN.md)。账户快照增加 `risk`，锁仅展示范围。内部转移在私推中提供实结价量和盈亏。以下为基础模式。
+
 独立进程通过 `Authorization: Bearer <session>` 确定用户。`sessions` 是入口签发的不透明会话到用户号的本地映射。部署时使用独立随机密钥，保护配置，轮换时重启网关。外部连接在受信任的 TLS 入口终止，柜台只在内部网络可见。查询参数、消息内容及路径均不能选取其他用户。
 
 1. 客户端先连接 `/private`。网关按用户路由，每个用户首个连接才使用 `upstream_token` 订阅相应分片 Leader 的 `/feed/{shard}/{user}`。Leader 在同一把锁内建立订阅并读取用户版本。网关的后续连接复用上游，最后一条连接释放时关闭上游。柜台没有为离线用户维护推送队列。

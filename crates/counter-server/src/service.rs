@@ -24,9 +24,9 @@ type Error = (StatusCode, String);
 type Reply = Result<Json<Value>, Error>;
 
 #[derive(Clone)]
-struct App {
-    config: Arc<Config>,
-    groups: Vec<Arc<Group>>,
+pub(crate) struct App {
+    pub config: Arc<Config>,
+    pub groups: Vec<Arc<Group>>,
 }
 
 fn unavailable(_: impl std::fmt::Display) -> Error {
@@ -41,6 +41,16 @@ fn invalid(error: impl ToString) -> Error {
 }
 
 impl App {
+    pub fn learner_term(&self, g: &Group, id: u64, applied: u64) -> Option<u64> {
+        let metrics = g.raft.metrics().borrow_watched().clone();
+        if self.config.voters.contains(&id) || !self.config.peers.contains_key(&id) {
+            return None;
+        }
+        metrics.committed_membership_config.get_node(&id)?;
+        let matched = metrics.replication.as_ref()?.get(&id)?.as_ref()?;
+        (matched.index >= applied).then_some(metrics.current_term)
+    }
+
     fn group(&self, id: Shard) -> Result<&Arc<Group>, Error> {
         self.groups
             .get(id as usize)
@@ -172,8 +182,14 @@ async fn read(State(app): State<App>, Path(user): Path<u64>, Query(q): Query<Rea
             state.archived,
         )
     };
+    let mut view = json!(account);
+    if g.risk.policy.is_some() {
+        view["locks"] = json!(account.locks.keys().collect::<Vec<_>>());
+    } else {
+        view.as_object_mut().unwrap().remove("risk");
+    }
     Ok(Json(
-        json!({"shard":g.shard,"applied":applied,"account":account,"receipt":receipt.as_ref().map(outcome),"hot":hot,"archived":archived}),
+        json!({"shard":g.shard,"applied":applied,"account":view,"receipt":receipt.as_ref().map(outcome),"hot":hot,"archived":archived}),
     ))
 }
 
@@ -312,24 +328,13 @@ async fn review(
     authorize(&app, &headers)?;
     let g = app.group(id)?;
     g.barrier().await.map_err(unavailable)?;
-    let metrics = g.raft.metrics().borrow_watched().clone();
-    if !g.sm.inner.read().state.reviews.contains_key(&request.key) {
-        let matched = metrics
-            .replication
-            .as_ref()
-            .and_then(|r| r.get(&request.replica))
-            .copied()
-            .flatten();
-        if app.config.voters.contains(&request.replica)
-            || metrics
-                .committed_membership_config
-                .get_node(&request.replica)
-                .is_none()
-            || matched.is_none_or(|m| m.index < request.applied)
-            || request.applied < *g.sm.progress.borrow()
-        {
-            return Err(invalid("learner not caught up"));
-        }
+    if !g.sm.inner.read().state.reviews.contains_key(&request.key)
+        && (request.applied < *g.sm.progress.borrow()
+            || app
+                .learner_term(g, request.replica, request.applied)
+                .is_none())
+    {
+        return Err(invalid("learner not caught up"));
     }
     let result = g
         .submit(Input::Review(request))

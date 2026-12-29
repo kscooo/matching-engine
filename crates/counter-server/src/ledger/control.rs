@@ -10,11 +10,7 @@ pub fn system_user(shard: Shard, shards: Shard, sub: u64) -> Result<u64> {
     Ok((SYSTEM.div_ceil(count) + sub) * count + u64::from(shard))
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Lock {
-    pub round: u64,
-    pub step: u32,
-}
+pub type Lock = risk_engine::Round;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +44,8 @@ pub struct Reviewed {
 
 impl Account {
     pub fn locked(&self, contract: u32) -> bool {
-        self.locks.contains_key(&0) || self.locks.contains_key(&contract)
+        self.locks.contains_key(&contract)
+            || (self.scope(contract) == 0 && self.locks.contains_key(&0))
     }
 
     pub fn reducible(&self, contract: u32) -> u64 {
@@ -82,37 +79,31 @@ impl Draft<'_> {
         let orders: Vec<_> = a
             .orders
             .values()
-            .filter(|o| {
-                !o.forced
-                    && a.locked(o.contract_id)
-                    && o.pending.as_ref().is_none_or(Pending::amend)
-            })
+            .filter(|o| !o.forced && a.locked(o.contract_id))
             .map(|o| o.order_id)
             .collect();
         for order_id in orders {
+            if let Some(p) = &a.orders[&order_id].pending
+                && !p.amend()
+            {
+                if self.policy.is_some()
+                    && !p.cancel()
+                    && let Some((key, r)) = self.withdraw_pending(user, p, FROZEN_BEFORE_SEND)?
+                {
+                    self.changes.values.receipts.insert(key, r);
+                    let mut o = a.orders.remove(&order_id).unwrap();
+                    a.set_hold(&mut o, 0)?;
+                    self.terminal(user, &mut o, None, End::NotSent(FROZEN_BEFORE_SEND));
+                }
+                continue;
+            }
             let order = a.orders.get_mut(&order_id).unwrap();
             order.retiring = order.pending.take();
-            self.changes.values.serial += 1;
-            ensure!(
-                self.changes.values.serial < (1 << 48),
-                "internal ids exhausted"
-            );
-            let client_id = INTERNAL | self.changes.values.serial;
             let command = MatchCommand::CancelOrder {
                 order_id,
                 user_id: user,
             };
-            let hash = Sha256::digest(rmp_serde::to_vec(&command)?).into();
-            let receipt = Receipt::queued(hash, Some(order_id), self.index);
-            self.changes
-                .values
-                .receipts
-                .insert((user, client_id), receipt);
-            order.pending = Some(Pending {
-                client_id,
-                command,
-                terms: None,
-            });
+            order.pending = Some(self.queued(user, order_id, command)?);
         }
         Ok(())
     }
@@ -124,11 +115,7 @@ impl Draft<'_> {
         }
         let user = r.user_id;
         ensure!(
-            r.key != 0
-                && r.round != 0
-                && user > 0
-                && user < SYSTEM
-                && user % u64::from(self.shards) == u64::from(self.shard),
+            r.key != 0 && r.round != 0 && self.owns(user, self.shard),
             "invalid review"
         );
         let mut a = self.user(user);
@@ -191,6 +178,7 @@ impl Draft<'_> {
                 Lock {
                     round: r.round,
                     step: r.step,
+                    ..Default::default()
                 },
             );
             self.cancel_locked(user, &mut a)?;
@@ -207,8 +195,7 @@ impl Draft<'_> {
             a.locks.remove(&r.scope);
         }
         self.changes.values.prices.extend(used.clone());
-        self.publish(user, a, None, None, None);
-        let notice = self.changes.notices.last_mut().unwrap();
+        let notice = self.publish(user, a, None, None, None);
         notice.event = Some(if r.freeze { "freeze" } else { "release" }.into());
         notice.contract_id = (r.scope != 0).then_some(r.scope);
         let reviewed = Reviewed {

@@ -2,6 +2,8 @@
 
 [中文](DESIGN.zh-CN.md) · [Counter protocol and venue mapping](../counter-server/DESIGN.md)
 
+With `risk` enabled, see [isolated and cross margin](../risk-engine/DESIGN.md) and [cross-shard ADL](../adl-service/DESIGN.md). Account snapshots include `risk` and expose lock scopes only. Private transfer updates include settled price, quantity and PnL. The following describes base mode.
+
 The gateway resolves `Authorization: Bearer <session>` through a protected local session map. Issue opaque random tokens separately from the upstream credential. Restart to rotate them. Terminate TLS at a trusted edge and isolate all counter ports. Query parameters and client messages cannot select a different user.
 
 1. Connect to `/private`. The first connection for a user subscribes to `/feed/{shard}/{user}` on the counter leader with `upstream_token`. Subscription and initial version observation are atomic at the source. Other sessions share that upstream until the last connection leaves. There is no source queue for offline users.

@@ -8,6 +8,8 @@ members = [
     "crates/counter-margin",
     "crates/counter-server",
     "crates/private-gateway",
+    "crates/risk-engine",
+    "crates/adl-service",
     "crates/match-core",
     "crates/match-api",
     "crates/match-raft",

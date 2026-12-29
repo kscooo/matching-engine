@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "adl-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures",
+ "parking_lot",
+ "reqwest",
+ "risk-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -438,6 +453,7 @@ dependencies = [
 name = "counter-server"
 version = "0.1.0"
 dependencies = [
+ "adl-service",
  "anyhow",
  "axum",
  "bytes",
@@ -451,6 +467,7 @@ dependencies = [
  "raft-log",
  "rdkafka",
  "reqwest",
+ "risk-engine",
  "rmp-serde",
  "rusqlite",
  "serde",
@@ -2524,6 +2541,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "risk-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "counter-margin",
+ "serde",
 ]
 
 [[package]]

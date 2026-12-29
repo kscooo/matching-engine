@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::prices::Price;
+pub mod risk;
 
 pub type Shard = u16;
 pub type Key = (u64, u64);
@@ -31,6 +32,18 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Action {
+    Mode {
+        contract_id: u32,
+        isolated: bool,
+    },
+    Margin {
+        contract_id: u32,
+        delta: i64,
+    },
+    Stop(risk::Condition),
+    CancelStop {
+        key: u64,
+    },
     Deposit {
         amount: i64,
     },
@@ -211,6 +224,8 @@ pub struct Account {
     pub realized: i64,
     pub positions: BTreeMap<u32, Position>,
     pub orders: BTreeMap<u64, Order>,
+    #[serde(default)]
+    pub risk: risk::Controls,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,6 +248,10 @@ pub struct Notice {
     pub side: Option<Side>,
     pub price: Option<i64>,
     pub qty: Option<u64>,
+    #[serde(default)]
+    pub adl: Option<u8>,
+    #[serde(default)]
+    pub pnl: Option<i64>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -246,6 +265,8 @@ pub struct State {
     pub serial: u64,
     pub archived: u64,
     pub pushed: u64,
+    #[serde(default)]
+    pub risk: risk::Results,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -268,6 +289,7 @@ impl fmt::Display for Changes {
 impl State {
     pub fn apply(&mut self, delta: State) {
         self.reviews.extend(delta.reviews);
+        self.risk.apply(delta.risk);
         self.users.extend(delta.users);
         self.receipts.extend(delta.receipts);
         self.reports.extend(delta.reports);
@@ -291,6 +313,8 @@ impl State {
 }
 
 pub struct Draft<'a> {
+    pub policy: Option<&'a risk::Policy>,
+
     pub term: u64,
     pub base: &'a State,
     pub changes: Changes,
@@ -304,6 +328,7 @@ pub struct Draft<'a> {
 
 #[derive(Debug)]
 pub enum Input {
+    Risk(risk::Command),
     Review(control::Review),
     Client(Request),
     Reports(Vec<MatchEvent>),
@@ -321,6 +346,7 @@ pub enum Input {
 
 #[derive(Debug)]
 pub enum Output {
+    Adl(risk::Ack),
     Reviewed(control::Reviewed),
     Receipt(Receipt),
     Send(Pending, u32),
@@ -409,6 +435,22 @@ impl Account {
         Ok(())
     }
 
+    fn close_at(&mut self, id: u32, qty: u64, price: i64) -> Result<i64> {
+        let p = self.positions.get_mut(&id).context("missing position")?;
+        let old = p.lots.unsigned_abs();
+        ensure!(qty > 0 && qty <= old, "reversal");
+        let part = |n: i64| (i128::from(n) * i128::from(qty) / i128::from(old)) as i64;
+        let basis = part(p.cost);
+        let margin = part(p.margin);
+        let pnl = (notional(price, qty)? - basis) * p.lots.signum();
+        p.lots -= p.lots.signum() * qty as i64;
+        p.cost -= basis;
+        p.margin -= margin;
+        self.realized = add(self.realized, pnl)?;
+        self.available = add(self.available, add(margin, pnl)?)?;
+        Ok(pnl)
+    }
+
     fn trade(&mut self, order: &mut Order, mut fill: Fill) -> Result<i64> {
         ensure!(
             fill.qty > 0 && fill.qty <= order.qty - order.filled,
@@ -423,29 +465,35 @@ impl Account {
             "price outside protection"
         );
         let gross = notional(fill.price, fill.qty)?;
-        let p = self.positions.entry(order.contract_id).or_default();
+        let keep = order.forced && self.scope(order.contract_id) != 0;
+        let before = self.available;
         let sign = if order.side == Side::Bid { 1 } else { -1 };
-        let lots = fill.qty as i64;
         if order.reduce_only {
-            let old = p.lots.abs();
-            ensure!(p.lots.signum() == -sign && lots <= old, "reversal");
-            let share = |n: i64| ((n as i128 * lots as i128) / old as i128) as i64;
-            let (basis, margin) = (share(p.cost), share(p.margin));
-            p.cost -= basis;
-            p.margin -= margin;
-            fill.pnl = (basis - gross) * sign;
-            self.realized = add(self.realized, fill.pnl)?;
-            self.available = add(self.available, margin + fill.pnl)?;
+            ensure!(
+                self.positions
+                    .get(&order.contract_id)
+                    .is_some_and(|p| p.lots.signum() == -sign),
+                "reversal"
+            );
+            fill.pnl = self.close_at(order.contract_id, fill.qty, fill.price)?;
         } else {
+            let p = self.positions.entry(order.contract_id).or_default();
             ensure!(p.lots == 0 || p.lots.signum() == sign, "wrong side");
             p.cost = add(p.cost, gross)?;
             p.margin = add(p.margin, initial(gross))?;
             self.available = add(self.available, -initial(gross))?;
+            p.lots += sign * fill.qty as i64;
         }
-        p.lots += sign * lots;
         fill.fee = fee(gross, fill.maker, order.terms.rates);
         self.available = add(self.available, -fill.fee)?;
         self.fees = add(self.fees, fill.fee)?;
+        if keep
+            && let Some(p) = self.positions.get_mut(&order.contract_id)
+            && p.lots != 0
+        {
+            p.margin = add(p.margin, self.available - before)?;
+            self.available = before;
+        }
         order.filled += fill.qty;
         let fee = fill.fee;
         order.fills.push(fill);
@@ -489,7 +537,7 @@ impl Draft<'_> {
         Ok(price)
     }
 
-    fn terms(&self, id: u32, limit: i64, qty: u64) -> Result<Terms> {
+    fn market_terms(&self, id: u32) -> Result<Terms> {
         let market = self.markets.get(&id).context("unknown market")?;
         let listing = market.listing.context("not listed")?;
         ensure!(
@@ -500,21 +548,120 @@ impl Draft<'_> {
             "market closed"
         );
         let price = self.live_price(id)?;
-        let mark = price.mark_price.context("missing mark")?;
-        ensure!(
-            limit > 0 && limit <= listing.ceiling && qty > 0 && qty <= MAX_LOTS,
-            "order bounds"
-        );
+        if self.policy.is_some() {
+            ensure!(
+                price.contract_id == id
+                    && price
+                        .mark_price
+                        .is_some_and(|m| m <= listing.ceiling && m <= risk_engine::MAX_PRICE),
+                "invalid mark"
+            );
+        }
+        let rates = self.policy.map(|cfg| {
+            let r = &cfg.rules[&id];
+            (r.maker_bps, r.taker_bps)
+        });
+        Ok(Terms {
+            rates,
+            version: self.policy.map_or(RISK_VERSION, |cfg| cfg.version),
+            price,
+            listing,
+            accepted_ns: self.now,
+        })
+    }
+
+    fn terms(&self, id: u32, limit: i64, qty: u64) -> Result<Terms> {
+        let terms = self.market_terms(id)?;
+        let mark = terms.price.mark_price.context("missing mark")?;
         ensure!(
             limit.abs_diff(mark) as u128 * 5 <= mark as u128,
             "price deviation"
         );
-        Ok(Terms {
-            rates: None,
-            version: RISK_VERSION,
+        self.precision(id, limit, qty, terms.listing.ceiling)?;
+        Ok(terms)
+    }
+
+    fn precision(&self, id: u32, price: i64, qty: u64, ceiling: i64) -> Result<()> {
+        ensure!(
+            (1..=ceiling).contains(&price) && (1..=MAX_LOTS).contains(&qty),
+            "order bounds"
+        );
+        if let Some(policy) = self.policy {
+            let r = &policy.rules[&id];
+            ensure!(
+                price % r.tick == 0 && qty.is_multiple_of(r.step),
+                "order precision"
+            );
+        }
+        Ok(())
+    }
+
+    fn build_order(
+        &mut self,
+        user_id: u64,
+        order_id: u64,
+        client_id: Option<u64>,
+        action: Action,
+        terms: Terms,
+    ) -> Result<Order> {
+        let Action::Place {
+            contract_id,
+            side,
             price,
-            listing,
-            accepted_ns: self.now,
+            qty,
+            kind,
+            reduce_only,
+        } = action
+        else {
+            bail!("expected placement")
+        };
+        let timestamp_ns = self.now;
+        let command = match kind {
+            Kind::Limit(tif) => PlaceLimit {
+                order_id,
+                user_id,
+                side,
+                price,
+                qty,
+                tif,
+                timestamp_ns,
+            },
+            Kind::Market(slippage_bps) => {
+                ensure!(slippage_bps < 10000, "slippage bounds");
+                PlaceMarket {
+                    order_id,
+                    user_id,
+                    side,
+                    qty,
+                    slippage_bps,
+                    price_limit: Some(price),
+                    timestamp_ns,
+                }
+            }
+        };
+        let pending = match client_id {
+            Some(client_id) => Pending {
+                client_id,
+                command,
+                terms: None,
+            },
+            None => self.queued(user_id, order_id, command)?,
+        };
+        Ok(Order {
+            forced: client_id.is_none(),
+            order_id,
+            contract_id,
+            side,
+            price,
+            qty,
+            kind,
+            reduce_only,
+            filled: 0,
+            frozen: 0,
+            terms,
+            pending: Some(pending),
+            retiring: None,
+            fills: vec![],
         })
     }
 
@@ -525,7 +672,7 @@ impl Draft<'_> {
         order: Option<&Order>,
         event: Option<MatchEvent>,
         end: Option<End>,
-    ) {
+    ) -> &mut Notice {
         account.version += 1;
         account.last_log = self.index;
         let contract_id = order.map(|o| o.contract_id);
@@ -533,7 +680,10 @@ impl Draft<'_> {
             .and_then(|o| o.fills.last())
             .filter(|f| event.is_some_and(|e| e.seq == f.seq))
             .cloned();
+        let adl = account.risk.prune(&account.positions, contract_id);
         self.changes.notices.push(Notice {
+            adl,
+            pnl: None,
             user_id: user,
             version: account.version,
             available: account.available,
@@ -568,13 +718,14 @@ impl Draft<'_> {
             fill,
         });
         self.changes.values.users.insert(user, account);
+        self.changes.notices.last_mut().unwrap()
     }
 
     fn collateral(&self, account: &Account) -> Result<BTreeMap<u32, Price>> {
         let mut marks = BTreeMap::new();
         let mut pnl = 0;
         for (&id, p) in &account.positions {
-            if p.lots == 0 {
+            if p.lots == 0 || account.scope(id) != 0 {
                 continue;
             }
             let price = self.live_price(id)?;
@@ -606,6 +757,21 @@ impl Draft<'_> {
         Ok(())
     }
 
+    fn withdraw_pending(
+        &self,
+        user: u64,
+        p: &Pending,
+        code: i32,
+    ) -> Result<Option<(Key, Receipt)>> {
+        let key = (user, p.client_id);
+        let mut r = self.receipt(key).context("missing receipt")?;
+        if r.uncertain || !matches!(r.delivery, Delivery::Queued | Delivery::Retry(_)) {
+            return Ok(None);
+        }
+        r.delivery = Delivery::Held(code);
+        Ok(Some((key, r)))
+    }
+
     fn client(&mut self, request: Request) -> Result<Output> {
         let Request {
             user_id,
@@ -614,11 +780,7 @@ impl Draft<'_> {
         } = request;
         let key = (user_id, client_id);
         ensure!(
-            user_id != 0
-                && client_id != 0
-                && user_id < control::SYSTEM
-                && client_id < control::INTERNAL
-                && user_id % u64::from(self.shards) == self.shard as u64,
+            self.owns(user_id, self.shard) && (1..control::INTERNAL).contains(&client_id),
             "bad identity"
         );
         let hash: [u8; 32] = Sha256::digest(rmp_serde::to_vec(&action)?).into();
@@ -631,6 +793,66 @@ impl Draft<'_> {
         let mut local_end = None;
         let mut held = None;
         let order = match action {
+            Action::Mode {
+                contract_id,
+                isolated,
+            } => {
+                ensure!(
+                    self.policy
+                        .is_some_and(|p| p.rules.contains_key(&contract_id)),
+                    "invalid contract"
+                );
+                account.mode(contract_id, isolated)?;
+                None
+            }
+            Action::Margin { contract_id, delta } => {
+                let cfg = self.policy.context("risk disabled")?;
+                account.margin(contract_id, delta)?;
+                let source = if delta < 0 { contract_id } else { 0 };
+                if let Some(v) = account
+                    .views(user_id)
+                    .into_iter()
+                    .find(|v| v.scope == source)
+                {
+                    let marks = risk::live(self.markets, self.now, self.ttl);
+                    ensure!(
+                        v.health(&cfg.rules, &marks)?.cushion(false) > 0,
+                        "unsafe withdrawal"
+                    );
+                    let prices = v
+                        .legs
+                        .iter()
+                        .map(|l| Ok((l.contract_id, self.market_terms(l.contract_id)?.price)))
+                        .collect::<Result<Vec<_>>>()?;
+                    self.changes.values.prices.extend(prices);
+                }
+                None
+            }
+            Action::Stop(c) => {
+                self.policy.context("risk disabled")?;
+                ensure!(
+                    account.risk.conditions.len() < MAX_ORDERS
+                        && !account.locked(c.contract_id)
+                        && (1..=risk_engine::MAX_PRICE).contains(&c.trigger)
+                        && account
+                            .positions
+                            .get(&c.contract_id)
+                            .is_some_and(|p| p.lots.unsigned_abs() >= c.qty),
+                    "invalid condition"
+                );
+                let t = self.terms(c.contract_id, c.limit, c.qty)?;
+                self.changes.values.prices.insert(c.contract_id, t.price);
+                account.risk.conditions.insert(client_id, c);
+                None
+            }
+            Action::CancelStop { key } => {
+                account
+                    .risk
+                    .conditions
+                    .remove(&key)
+                    .context("missing condition")?;
+                None
+            }
             Action::Deposit { amount } => {
                 ensure!(amount > 0, "deposit must be positive");
                 account.available = add(account.available, amount)?;
@@ -639,62 +861,21 @@ impl Draft<'_> {
             }
             Action::Place {
                 contract_id,
-                side,
                 price,
                 qty,
-                kind,
                 reduce_only,
+                ..
             } => {
-                ensure!(!account.locked(contract_id), "frozen");
+                ensure!(
+                    !account.locked(contract_id) && (reduce_only || !account.locked(0)),
+                    "scope frozen"
+                );
                 ensure!(account.orders.len() < MAX_ORDERS, "too many orders");
                 let terms = self.terms(contract_id, price, qty)?;
                 serial += 1;
                 ensure!(serial < (1 << 48), "order ids exhausted");
                 let order_id = (u64::from(self.shard) << 48) | serial;
-                let timestamp_ns = self.now;
-                let command = match kind {
-                    Kind::Limit(tif) => PlaceLimit {
-                        order_id,
-                        user_id,
-                        side,
-                        price,
-                        qty,
-                        tif,
-                        timestamp_ns,
-                    },
-                    Kind::Market(slippage_bps) => {
-                        ensure!(slippage_bps < 10000, "slippage bounds");
-                        PlaceMarket {
-                            order_id,
-                            user_id,
-                            side,
-                            qty,
-                            slippage_bps,
-                            price_limit: Some(price),
-                            timestamp_ns,
-                        }
-                    }
-                };
-                Some(Order {
-                    forced: false,
-                    order_id,
-                    contract_id,
-                    side,
-                    price,
-                    qty,
-                    kind,
-                    reduce_only,
-                    filled: 0,
-                    frozen: 0,
-                    terms,
-                    pending: Some(Pending {
-                        client_id,
-                        command,
-                        terms: None,
-                    }),
-                    retiring: None,
-                    fills: vec![],
-                })
+                Some(self.build_order(user_id, order_id, Some(client_id), action, terms)?)
             }
             Action::Amend { order_id, .. } | Action::Cancel { order_id } => {
                 let mut order = account
@@ -703,7 +884,7 @@ impl Draft<'_> {
                     .context("no active order")?;
                 let (command, terms) = if let Action::Amend { price, qty, .. } = action {
                     ensure!(
-                        !order.forced && !account.locked(order.contract_id),
+                        !order.forced && !account.locked(order.contract_id) && !account.locked(0),
                         "frozen"
                     );
                     ensure!(
@@ -724,16 +905,11 @@ impl Draft<'_> {
                     ensure!(!order.forced, "protected IOC");
                     if let Some(p) = order.pending.take() {
                         ensure!(!p.cancel(), "cancel in progress");
-                        let key = (user_id, p.client_id);
-                        let mut r = self.receipt(key).context("missing receipt")?;
-                        if !r.uncertain
-                            && matches!(r.delivery, Delivery::Queued | Delivery::Retry(_))
-                        {
+                        held = self.withdraw_pending(user_id, &p, CANCELED_BEFORE_SEND)?;
+                        if held.is_some() {
                             if !p.amend() {
                                 local_end = Some(End::NotSent(CANCELED_BEFORE_SEND));
                             }
-                            r.delivery = Delivery::Held(CANCELED_BEFORE_SEND);
-                            held = Some((key, r));
                         } else {
                             ensure!(p.amend(), "placement awaiting report");
                             order.retiring = Some(p);
@@ -801,7 +977,7 @@ impl Draft<'_> {
         }
         if !pending.cancel() && !order.forced {
             let delisted = listing.is_some_and(|l| l.delisted);
-            if account.locked(id) {
+            if account.locked(id) && !(self.policy.is_some() && receipt.uncertain) {
                 ensure!(!receipt.uncertain, "frozen in flight");
                 return self.resolve(key, receipt, Delivery::Held(FROZEN_BEFORE_SEND));
             }
@@ -891,8 +1067,14 @@ impl Draft<'_> {
             }
             account.orders.insert(order.order_id, order.clone());
         }
-        if event.is_some() {
-            self.cancel_locked(user, &mut account)?;
+        if event.is_some() || end.is_some() {
+            self.on_risk_order(
+                user,
+                &mut account,
+                &order,
+                event.map(|e| e.seq),
+                end.is_some(),
+            )?;
         }
         self.publish(user, account, Some(&order), event, end);
         Ok(())
@@ -900,7 +1082,11 @@ impl Draft<'_> {
 
     pub fn run(&mut self, input: Input) -> Result<Output> {
         match input {
-            Input::Review(r) => self.review(r),
+            Input::Review(r) => {
+                ensure!(self.policy.is_none(), "managed by risk learners");
+                self.review(r)
+            }
+            Input::Risk(c) => self.risk(c),
             Input::Client(r) => self.client(r),
             Input::Claim { key, attempt } => self.claim(key, attempt),
             Input::Reply {

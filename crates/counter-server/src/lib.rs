@@ -15,10 +15,12 @@ use sha2::{Digest, Sha256};
 use consensus::{Group, Machine, Raft};
 use ledger::{Markets, Shard};
 
+pub mod adl;
 mod consensus;
 pub mod ledger;
 mod network;
 mod relay;
+mod risk_runtime;
 mod service;
 pub mod settlement;
 mod wal;
@@ -29,6 +31,8 @@ pub use price_api::now_ns as now;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub cluster: String,
+    #[serde(default)]
+    pub risk: Option<ledger::risk::Policy>,
     pub node: u64,
     pub peers: BTreeMap<u64, SocketAddr>,
     pub voters: BTreeSet<u64>,
@@ -58,10 +62,22 @@ impl Config {
             shard,
             &self.contracts,
         );
-        format!(
-            "{:x}",
-            Sha256::digest(rmp_serde::to_vec(&topology).expect("topology"))
-        )
+        let mut bytes = rmp_serde::to_vec(&topology).expect("topology");
+        if let Some(p) = &self.risk {
+            bytes.extend(
+                rmp_serde::to_vec(&(
+                    "risk-v1",
+                    &p.queue.topic,
+                    p.version,
+                    &p.rules,
+                    p.fund,
+                    p.red_line,
+                    p.band_bps,
+                ))
+                .unwrap(),
+            );
+        }
+        format!("{:x}", Sha256::digest(bytes))
     }
 }
 
@@ -73,6 +89,9 @@ pub fn settings<T: serde::de::DeserializeOwned>() -> Result<T> {
 }
 
 pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
+    if let Some(p) = &config.risk {
+        p.validate(&config)?;
+    }
     let config = Arc::new(config);
     let node = config.node;
     let addr = config.peers.get(&node).context("unknown node")?;
@@ -170,6 +189,7 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
             config.shards,
             markets.clone(),
             config.ttl_ms * 1_000_000,
+            config.risk.clone(),
         );
         if voter {
             relay::start(config.clone(), group.clone())?;
@@ -179,7 +199,8 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
     }
     relay::watch(config.clone(), markets)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, service::router(config, groups)).await?;
+    let risk = risk_runtime::router(config.clone(), groups.clone())?;
+    axum::serve(listener, service::router(config, groups).merge(risk)).await?;
     Ok(())
 }
 

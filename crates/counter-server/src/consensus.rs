@@ -21,8 +21,10 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
+use crate::ledger::risk::{Command, Phase, Policy};
 use crate::ledger::{Changes, Draft, Input, Markets, Notice, Output, Shard, State};
 use crate::now;
+use crate::risk_runtime::Runtime;
 
 openraft::declare_raft_types!(
     pub TypeConfig:
@@ -45,6 +47,8 @@ pub type Feed = broadcast::Sender<Arc<(u64, Notice)>>;
 pub struct Inner {
     pub applied: Option<LogId>,
     pub state: State,
+    pub stops: BTreeSet<u64>,
+    pub batches: BTreeSet<u64>,
     pub feeds: BTreeMap<u64, Feed>,
     pub pending: BTreeSet<(u64, u64)>,
     membership: Membership,
@@ -52,18 +56,33 @@ pub struct Inner {
 }
 
 impl Inner {
-    fn index(&mut self, user: u64, account: &crate::ledger::Account) {
-        if let Some(old) = self.state.users.get(&user) {
-            for p in old.orders.values().filter_map(|o| o.pending.as_ref()) {
-                self.pending.remove(&(user, p.client_id));
+    fn index(&mut self, delta: &State) {
+        for (&id, b) in &delta.risk.batches {
+            if matches!(b.phase, Phase::Ready | Phase::Adl | Phase::InFlight(_)) {
+                self.batches.insert(id);
+            } else {
+                self.batches.remove(&id);
             }
         }
-        self.pending.extend(
-            account
-                .orders
-                .values()
-                .filter_map(|o| Some((user, o.pending.as_ref()?.client_id))),
-        );
+        for (&user, account) in &delta.users {
+            if account.risk.conditions.is_empty() {
+                self.stops.remove(&user);
+            } else {
+                self.stops.insert(user);
+            }
+
+            if let Some(old) = self.state.users.get(&user) {
+                for p in old.orders.values().filter_map(|o| o.pending.as_ref()) {
+                    self.pending.remove(&(user, p.client_id));
+                }
+            }
+            self.pending.extend(
+                account
+                    .orders
+                    .values()
+                    .filter_map(|o| Some((user, o.pending.as_ref()?.client_id))),
+            );
+        }
     }
 }
 
@@ -118,9 +137,7 @@ fn unpack(data: Bytes, identity: &str) -> io::Result<Inner> {
         }),
         ..Default::default()
     };
-    for (&user, a) in &ledger.users {
-        inner.index(user, a);
-    }
+    inner.index(&ledger);
     inner.state = ledger;
     Ok(inner)
 }
@@ -276,9 +293,7 @@ impl RaftStateMachine<TypeConfig> for Machine {
                     if self.updates.receiver_count() > 0 {
                         touched.extend(changes.values.users.keys().copied());
                     }
-                    for (&user, a) in &changes.values.users {
-                        inner.index(user, a);
-                    }
+                    inner.index(&changes.values);
                     inner.state.apply(changes.values);
                     for notice in changes.notices {
                         if let Some(feed) = inner.feeds.get(&notice.user_id) {
@@ -338,6 +353,7 @@ pub struct Group {
     pub shards: Shard,
     pub markets: Arc<RwLock<Markets>>,
     pub ttl: u64,
+    pub risk: Runtime,
     queue: mpsc::Sender<Job>,
 }
 
@@ -349,6 +365,7 @@ impl Group {
         shards: Shard,
         markets: Arc<RwLock<Markets>>,
         ttl: u64,
+        policy: Option<Policy>,
     ) -> Arc<Self> {
         let (queue, mut rx) = mpsc::channel(4096);
         let group = Arc::new(Self {
@@ -358,6 +375,7 @@ impl Group {
             shards,
             markets,
             ttl,
+            risk: Runtime::new(policy),
             queue,
         });
         let writer = group.clone();
@@ -421,6 +439,7 @@ impl Group {
             changes.values.pushed = state.pushed;
             let markets = self.markets.read();
             let mut draft = Draft {
+                policy: self.risk.policy.as_ref(),
                 term: leader.term,
                 base: state,
                 changes,
@@ -434,6 +453,11 @@ impl Group {
             let answers = inputs
                 .into_iter()
                 .map(|i| {
+                    if let Input::Risk(Command::Propose(l, _) | Command::Indicators(l, _, _)) = &i
+                        && !self.risk.active(*l)
+                    {
+                        return Err("expired lease".to_owned());
+                    }
                     let save = (!matches!(i, Input::Client(_) | Input::Archive(_)))
                         .then(|| draft.changes.clone());
                     draft.run(i).map_err(|e| {

@@ -2,6 +2,8 @@
 
 [中文](DESIGN.zh-CN.md) · [Margin arithmetic](../counter-margin/DESIGN.md) · [Private gateway](../private-gateway/DESIGN.md)
 
+With `risk` enabled, see [isolated and cross margin](../risk-engine/DESIGN.md) and [cross-shard ADL](../adl-service/DESIGN.md). Account snapshots include `risk` and expose lock scopes only. Private transfer updates include settled price, quantity and PnL. The following describes base mode.
+
 The matching engine sequences requests by contract. The counter owns each user in exactly one group, `user_id % shards`. The matching engine establishes execution facts. The counter admits orders, reserves collateral and applies those facts to the ledger.
 
 ## Venue decisions

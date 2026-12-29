@@ -243,6 +243,7 @@ async fn account(
             matches!(
                 k.as_str(),
                 "positions"
+                    | "risk"
                     | "orders"
                     | "version"
                     | "locks"
