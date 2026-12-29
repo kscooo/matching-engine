@@ -1,6 +1,6 @@
 # Benchmarks
 
-[简体中文](./BENCHMARK.zh-CN.md) · [Commands](./README.md#tests-and-benchmarks)
+[简体中文](./BENCHMARK.zh-CN.md) · [Commands](./README.md#benchmarks)
 
 2026-12-26. Three voters shared one host and one NVMe drive. Throughput and latency are medians of 4 runs of 3 seconds each. TPS counts successful commands. Latency covers submission to reply, excluding MQ acknowledgments. Each contract used one local stream in the gRPC test.
 

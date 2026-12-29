@@ -1,6 +1,6 @@
 # 撮合引擎设计
 
-[English](./DESIGN.md) · [部署与测试](./README.zh-CN.md) · [压测](./BENCHMARK.zh-CN.md)
+[English](./DESIGN.md) · [部署](./README.zh-CN.md) · [压测](./BENCHMARK.zh-CN.md)
 
 ## 架构与复制
 

@@ -23,15 +23,10 @@ For a dedicated feed, add a node to `nodes` with `{ id = 5, addr = "match-5.matc
 
 Groups form when all voters arrive. One failed group stops the process. Allow restarts and alert on repeated exits. **Never rejoin a voter with an empty directory.** That loses votes and acknowledged logs. Without S3 the WAL grows indefinitely.
 
-## Tests and benchmarks
+## Benchmarks
 
-Use a real disk for `TMPDIR`. Limit concurrency to stay within the open file budget. Tests include mock S3 and Kafka and a million-order snapshot. Linux also injects sync failures and truncates unsynced data to simulate power loss.
+Use a real disk for `TMPDIR`. The CLI starts three local voters and reports throughput, latency, resource use and per-group metrics as JSON. Choose `--entry queue`, `leader` or `follower` to measure the local queue, direct gRPC or forwarding.
 
 ```sh
-cargo test --locked -p match-bench -- --test-threads=4
-cargo run --release -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
-MATCH_E2E_CHAOS_ROUNDS=100 cargo test --release -p match-bench --test cluster random_faults
-MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 cargo test --release -p match-bench --test cluster wal_tail -- --nocapture
+cargo run --release --locked -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
 ```
-
-For [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html), create bucket `matching-e2e` and set `MATCH_E2E_MOTO_PORT`. For three or more test brokers, set `MATCH_E2E_KAFKA_BROKERS` and run `cargo test -p match-bench --test cluster real_cluster -- --ignored`.

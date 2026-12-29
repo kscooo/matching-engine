@@ -23,15 +23,10 @@ Kubernetes 使用 `docker build -t match-server .` 构建镜像。把可拉取�
 
 投票节点到齐后自动建组。任一组异常停止会退出整个进程，可自动重启并对反复失败告警。**勿清空投票节点目录后重新加入**，否则会丢失投票和已确认的日志。没有 S3 时 WAL 会持续增长。
 
-## 测试和压测
+## 压测
 
-`TMPDIR` 指向真实磁盘。限制并发，避免同时打开过多文件。默认包含模拟 S3、Kafka 和百万挂单快照。Linux 还注入刷盘失败并截掉未同步数据来模拟断电。
+将 `TMPDIR` 指向真实磁盘。压测工具启动三个本地投票节点，以 JSON 输出吞吐、延迟、资源开销和各组指标。`--entry` 可选 `queue`（本地队列）、`leader`（gRPC 直连）或 `follower`（gRPC 转发）。
 
 ```sh
-cargo test --locked -p match-bench -- --test-threads=4
-cargo run --release -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
-MATCH_E2E_CHAOS_ROUNDS=100 cargo test --release -p match-bench --test cluster random_faults
-MATCH_E2E_REPLAY_BASE=1000000 MATCH_E2E_REPLAY_ORDERS=640000 cargo test --release -p match-bench --test cluster wal_tail -- --nocapture
+cargo run --release --locked -p match-bench -- --contracts 16 --groups 4 --concurrency 32768 --batch-size 16384
 ```
-
-可选环境为 [Moto](https://docs.getmoto.org/en/latest/docs/server_mode.html)（建桶 `matching-e2e`，设 `MATCH_E2E_MOTO_PORT`），或至少三个测试 broker（设 `MATCH_E2E_KAFKA_BROKERS`，运行 `cargo test -p match-bench --test cluster real_cluster -- --ignored`）。

@@ -1,6 +1,6 @@
 # Matching engine design
 
-[简体中文](./DESIGN.zh-CN.md) · [Deployment and tests](./README.md) · [Benchmarks](./BENCHMARK.md)
+[简体中文](./DESIGN.zh-CN.md) · [Deployment](./README.md) · [Benchmarks](./BENCHMARK.md)
 
 ## Architecture and replication
 

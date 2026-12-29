@@ -1208,32 +1208,20 @@ name = "match-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
- "bincode",
- "bytes",
  "clap",
  "futures",
  "libc",
  "match-api",
  "match-core",
  "match-raft",
- "match-server",
- "object_store",
- "openraft",
  "parking_lot",
  "rand 0.8.8",
- "rdkafka",
- "rmp-serde",
- "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
- "toml",
  "tonic",
  "tracing-subscriber",
- "zstd",
 ]
 
 [[package]]
