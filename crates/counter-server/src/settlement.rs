@@ -94,7 +94,7 @@ impl Settlement {
     }
 
     async fn request(&self, id: Shard, batch: Option<&Bytes>) -> Result<Response> {
-        for delay in [0, 50, 250, 750] {
+        for delay in [0, 50, 250, 750, 1500] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
             for addr in &self.peers {
                 let req = match batch {
@@ -129,9 +129,8 @@ impl Settlement {
                 needed.push(id);
             }
         }
-        for id in needed {
-            self.request(id, Some(&body)).await?;
-        }
+        futures::future::try_join_all(needed.into_iter().map(|id| self.request(id, Some(&body))))
+            .await?;
         Ok(())
     }
 }

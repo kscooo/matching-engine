@@ -16,6 +16,7 @@ use consensus::{Group, Machine, Raft};
 use ledger::{Markets, Shard};
 
 pub mod adl;
+mod clearing;
 mod consensus;
 pub mod ledger;
 mod network;
@@ -33,6 +34,8 @@ pub struct Config {
     pub cluster: String,
     #[serde(default)]
     pub risk: Option<ledger::risk::Policy>,
+    #[serde(default)]
+    pub clearing: Option<clearing::Config>,
     pub node: u64,
     pub peers: BTreeMap<u64, SocketAddr>,
     pub voters: BTreeSet<u64>,
@@ -51,7 +54,7 @@ pub struct Config {
 }
 
 impl Config {
-    fn identity(&self, shard: Shard) -> String {
+    fn storage_identity(&self, shard: Shard) -> String {
         let members: Vec<_> = self.peers.keys().collect();
         let topology = (
             "counter-v1",
@@ -79,6 +82,27 @@ impl Config {
         }
         format!("{:x}", Sha256::digest(bytes))
     }
+
+    fn identity(&self, shard: Shard) -> String {
+        let base = self.storage_identity(shard);
+        let mut bytes = base.as_bytes().to_vec();
+        if let Some(cfg) = &self.clearing {
+            bytes.extend(
+                rmp_serde::to_vec(&(
+                    "clearing-v1",
+                    &cfg.topic,
+                    cfg.partitions,
+                    self.ttl_ms,
+                    cfg.delist_window_secs,
+                    &cfg.funding,
+                ))
+                .unwrap(),
+            );
+        } else {
+            return base;
+        }
+        format!("{:x}", Sha256::digest(bytes))
+    }
 }
 
 pub fn settings<T: serde::de::DeserializeOwned>() -> Result<T> {
@@ -91,6 +115,9 @@ pub fn settings<T: serde::de::DeserializeOwned>() -> Result<T> {
 pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
     if let Some(p) = &config.risk {
         p.validate(&config)?;
+    }
+    if let Some(cfg) = &config.clearing {
+        cfg.validate(&config)?;
     }
     let config = Arc::new(config);
     let node = config.node;
@@ -126,9 +153,11 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
     for shard in 0..config.shards {
         let identity = config.identity(shard);
         let dir = config.dir.join(format!("shard-{shard}"));
-        let mut log = wal::LogStore::open(&dir, &(node, &identity))?;
+        let storage = config.storage_identity(shard);
+        let mut log = wal::LogStore::open(&dir, &(node, &storage))?;
+        wal::pin_clearing(&dir, config.clearing.as_ref().map(|_| identity.as_str()))?;
         let adopt = voter && config.peers.len() > config.voters.len();
-        let sm = Machine::load(dir.join("snapshot.bin"), identity.clone(), adopt)?;
+        let sm = Machine::load(dir.join("snapshot.bin"), storage, adopt)?;
         let purged = log.get_log_state().await?.last_purged_log_id;
         ensure!(
             sm.inner.read().applied >= purged,
@@ -198,6 +227,9 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
         groups.push(group);
     }
     relay::watch(config.clone(), markets)?;
+    if voter && let Some(cfg) = &config.clearing {
+        clearing::start(cfg.clone(), groups.clone(), relay::channels(&config.admin)?);
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let risk = risk_runtime::router(config.clone(), groups.clone())?;
     axum::serve(listener, service::router(config, groups).merge(risk)).await?;

@@ -196,6 +196,9 @@ impl Model {
             let limit = index * i128::from(self.cfg.basis_limit_bps) / 10_000;
             match (q.bid, q.ask) {
                 (Some(b), Some(a)) if b > 0 && a > b => {
+                    let spread = (i128::from(b) - index).max(0) - (index - i128::from(a)).max(0);
+                    price.premium_ppm =
+                        Some((spread * 1_000_000 / index).clamp(-1_000_000, 1_000_000) as i32);
                     let mid = i128::from(rounded(i128::from(a) + i128::from(b), 2)?);
                     let reference = match (q.last, q.last_trade_ns) {
                         (Some(last), Some(t))
@@ -210,7 +213,10 @@ impl Model {
                     };
                     Some((reference - index).clamp(-limit, limit) as i64)
                 }
-                (None, None) | (Some(1..), None) | (None, Some(1..)) => Some(0),
+                (None, None) | (Some(1..), None) | (None, Some(1..)) => {
+                    price.premium_ppm = Some(0);
+                    Some(0)
+                }
                 _ => None,
             }
         });

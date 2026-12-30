@@ -8,6 +8,7 @@ service ContractAdmin {
   rpc ListContract(ListContractRequest) returns (ContractReply);
   rpc DelistContract(ContractRequest) returns (ContractReply);
   rpc GetContract(ContractRequest) returns (ContractInfo);
+  rpc FenceContract(ContractRequest) returns (ContractReply);
 }
 
 message ListContractRequest {
@@ -30,6 +31,9 @@ message ContractInfo {
   uint64 revision = 3;
   uint64 last_seq = 4;
   ContractRules rules = 5;
+  optional uint64 delisted_at_ns = 6;
+  optional uint64 delisted_seq = 7;
+  uint64 timestamp_ns = 8;
 }
 
 message ContractReply {

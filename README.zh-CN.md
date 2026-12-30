@@ -45,7 +45,7 @@ cargo build --locked --release --workspace --bins
 
 1. 启动带两个行情 Learner 的[撮合集群](#撮合集群)，通过 [ListContract](./crates/match-api/proto/contract_admin.proto) 发布合约计划。各服务使用一致的合约编号和交易时间。
 2. 为下列进程分别复制各自 `crates/<服务名>/example.toml`。替换数据库、行情源、集群和监听地址。第二个价格进程改用 8511，两者共享选举前缀和价格主题。
-3. 参照[柜台](crates/counter-server/DESIGN.md#deployment)、[风控和中继](crates/adl-service/DESIGN.md#deployment)及[私有网关](crates/private-gateway/DESIGN.md#configuration)准备 JSON。为三个投票节点和两个扫描副本配置相同的 risk 对象，替换所有示例令牌。启动归档、柜台、结算、选人、中继与私有网关。首次建组只对一个投票节点使用一次 `--bootstrap`。确认行情已同步、两路以上报价有效再开放交易。
+3. 参照[柜台](crates/counter-server/DESIGN.md#deployment)、[风控和中继](crates/adl-service/DESIGN.md#deployment)及[私有网关](crates/private-gateway/DESIGN.md#configuration)准备 JSON。为三个投票节点和两个扫描副本配置相同的 risk 对象，按[资金费与下币清算](crates/counter-server/DESIGN.zh-CN.md#资金费与下币清算)配置 clearing 和首期时间，替换所有示例令牌。启动归档、柜台、结算、选人、中继与私有网关。首次建组只对一个投票节点使用一次 `--bootstrap`。确认行情已同步、两路以上报价有效再开放交易。
 
 ```sh
 target/release/bar-writer writer.toml

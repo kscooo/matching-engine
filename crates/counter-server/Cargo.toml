@@ -18,6 +18,7 @@ match-core.workspace = true
 openraft.workspace = true
 parking_lot.workspace = true
 price-api = { path = "../price-api" }
+prost.workspace = true
 raft-log.workspace = true
 rdkafka.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

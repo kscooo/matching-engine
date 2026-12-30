@@ -45,7 +45,7 @@ The commands below start the [bar writer](./crates/bar-writer/example.toml), [ma
 
 1. Start the [matching cluster](#matching-cluster) with two market data learners. Register the contract through [ListContract](./crates/match-api/proto/contract_admin.proto). Use the same contract ID and trading schedule across services.
 2. Copy each service's `crates/<service>/example.toml` to the files below. Set the database, feeds, cluster and listen addresses. Bind the second price publisher to 8511 with the same election prefix and price topic.
-3. Prepare JSON using the [counter](crates/counter-server/DESIGN.md#deployment), [risk and relay](crates/adl-service/DESIGN.md#deployment) and [private gateway](crates/private-gateway/DESIGN.md#configuration) templates. Add the same risk object to three voters and two scanners. Replace all example tokens. Start archive, counter, settlement, ADL selection, relay and private gateway. Bootstrap one voter once. Verify synchronized books and at least two fresh sources before opening trading.
+3. Prepare JSON using the [counter](crates/counter-server/DESIGN.md#deployment), [risk and relay](crates/adl-service/DESIGN.md#deployment) and [private gateway](crates/private-gateway/DESIGN.md#configuration) templates. Use identical risk and [clearing](crates/counter-server/DESIGN.md#funding-and-delisting) policies on three voters and two scanners. Set the first funding time before starting. Replace all example tokens. Start archive, counter, settlement, ADL selection, relay and private gateway. Bootstrap one voter once. Verify synchronized books and at least two fresh sources before opening trading.
 
 ```sh
 target/release/bar-writer writer.toml

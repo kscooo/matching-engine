@@ -181,6 +181,9 @@ impl MatchStateMachine {
             revision: state.revision,
             last_seq: state.next_seq - 1,
             rules: Some(state.rules.clone().encode()),
+            delisted_at_ns: state.delisting.map(|d| d.0),
+            delisted_seq: state.delisting.map(|d| d.1),
+            timestamp_ns: state.timestamp_ns,
         })
     }
 
@@ -368,6 +371,9 @@ impl MatchStateMachine {
                 let count = commands.len() as u64;
                 self.observer.metrics.commands_executed.add(count);
                 let run = |book: &mut OrderBook| {
+                    if commands.is_empty() {
+                        return vec![respond(book, index, Ok(0))];
+                    }
                     let run = |cmd| {
                         let result = book.execute(cmd, version);
                         respond(book, index, result)

@@ -12,6 +12,8 @@
 
 [OKX 基差](https://www.okx.com/help/ii-mark-price-and-last-price)、[Bybit 定价](https://www.bybit.com/en/learn/trading/last-price-vs-mark-price-in-futures)、[Hyperliquid 指数](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/robust-price-indices) 和 [Binance USDⓈ-M 字段](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/websocket_streams/models/mark_price_stream_response.py) 区分指数、标记和成交。此处选用外部加权指数与限幅平滑基差，不引入资金费率预估或其他合约模型。参数是本系统策略。
 
+为[资金费结算](../counter-server/DESIGN.zh-CN.md#资金费与下币清算)单独采集 `premium_ppm`。以 I 为有效指数，取 `(max(买一 − I, 0) − max(I − 卖一, 0)) × 1000000 / I`，按 i128 计算、向零取整，限制在正负一百万。当前本地行情只提供最优价，故按最优价计算，未建模深度冲击。同步空簿或单边簿取零。失去同步、指数无效或盘口交叉时缺失。标记的平滑基差不参与此项计算。
+
 ## 发布与补发
 
 每合约用 etcd v3 JSON 网关申请 3 秒租约，原子比较 owner 不存在后创建。创建修订作 epoch。约 600 ms 续约，按请求开始时间保守设本地上限 2 秒，单个请求超时 450 ms。每个样本事务校验创建修订与租约，写 head 和有序待发记录，成功才唤醒最新值订阅。失去资格立即撤下报价。新主读取 head，时间不得倒退。etcd 不可用时暂停发布，禁止恢复到更低的修订号。

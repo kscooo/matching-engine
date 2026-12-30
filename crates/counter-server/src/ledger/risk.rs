@@ -99,6 +99,8 @@ pub struct Task {
     pub lots: i64,
     pub price: i64,
     pub params: u32,
+    #[serde(default)]
+    pub funded_at_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +147,8 @@ pub struct Results {
     pub batches: BTreeMap<u64, Batch>,
     pub received: BTreeMap<String, Ack>,
     pub confirmed: BTreeMap<String, Ack>,
+    #[serde(default)]
+    pub deficit: Option<i64>,
 }
 
 impl Results {
@@ -154,6 +158,7 @@ impl Results {
         self.batches.extend(d.batches);
         self.received.extend(d.received);
         self.confirmed.extend(d.confirmed);
+        self.deficit = d.deficit.or(self.deficit);
     }
 }
 
@@ -369,7 +374,13 @@ impl Draft<'_> {
         Ok(order_id)
     }
 
-    fn risk_notice(&mut self, user_id: u64, account: Account, event: &str, id: u32) -> &mut Notice {
+    pub(super) fn risk_notice(
+        &mut self,
+        user_id: u64,
+        account: Account,
+        event: &str,
+        id: u32,
+    ) -> &mut Notice {
         let position = account.positions.get(&id).cloned();
         let n = self.publish(user_id, account, None, None, None);
         n.event = Some(event.into());
@@ -514,7 +525,7 @@ impl Draft<'_> {
         self.risk_notice(user_id, a, label, p.scope);
         Ok(())
     }
-    fn fund(&self) -> Result<Account> {
+    pub(super) fn fund(&self) -> Result<Account> {
         let mut a = self.user(system_user(self.shard, self.shards, 1)?);
         if a.version == 0 {
             a.available = self.policy.unwrap().fund;
@@ -522,8 +533,26 @@ impl Draft<'_> {
         Ok(a)
     }
 
-    fn save_fund(&mut self, mut a: Account) -> Result<()> {
-        ensure!(a.frozen >= 0 && a.available >= 0, "insurance overdraft");
+    fn save_fund(&mut self, a: Account) -> Result<()> {
+        ensure!(a.available >= 0, "insurance overdraft");
+        self.settle_fund(a, 0)
+    }
+
+    pub(super) fn settle_fund(&mut self, mut a: Account, change: i64) -> Result<()> {
+        ensure!(a.frozen >= 0, "insurance reservation overdraft");
+        let debt = self
+            .latest(|s| s.risk.deficit.as_ref())
+            .copied()
+            .unwrap_or_default();
+        let net = add(add(a.available, change)?, -debt)?;
+        if debt > 0 || net < 0 {
+            self.changes.values.risk.deficit = Some(
+                net.min(0)
+                    .checked_neg()
+                    .context("insurance deficit overflow")?,
+            );
+        }
+        a.available = net.max(0);
         a.version += 1;
         a.last_log = self.index;
         self.changes
@@ -672,6 +701,7 @@ impl Draft<'_> {
             lots: p.lots.signum() * qty as i64,
             price: b.price,
             params: cfg.version,
+            funded_at_ns: self.progress(c.contract_id).last.map(|s| s.cut.time_ns),
         });
         self.changes.values.risk.batches.insert(id, b);
         Ok(())
@@ -684,7 +714,8 @@ impl Draft<'_> {
         }
         let cfg = self.policy.unwrap();
         ensure!(
-            t.target == self.shard
+            t.funded_at_ns == self.progress(t.contract_id).last.map(|s| s.cut.time_ns)
+                && t.target == self.shard
                 && self.owns(t.user_id, t.target)
                 && t.params == cfg.version
                 && cfg.rules.contains_key(&t.contract_id)

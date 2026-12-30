@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::prices::Price;
+pub mod clearing;
 pub mod risk;
 
 pub type Shard = u16;
@@ -81,7 +82,11 @@ pub struct Listing {
     #[serde(skip)]
     pub delisted: bool,
     #[serde(skip)]
+    pub delisting: Option<(u64, u64)>,
+    #[serde(skip)]
     pub last_seq: u64,
+    #[serde(skip)]
+    pub timestamp_ns: u64,
     pub ceiling: i64,
     #[serde(skip)]
     pub checked_ns: u64,
@@ -99,6 +104,8 @@ pub struct Terms {
 
 #[derive(Default, Clone)]
 pub struct Market {
+    pub clearing: bool,
+    pub funding: Option<clearing::Schedule>,
     pub listing: Option<Listing>,
     pub price: Option<Price>,
 }
@@ -227,6 +234,8 @@ pub struct Account {
     pub orders: BTreeMap<u64, Order>,
     #[serde(default)]
     pub risk: risk::Controls,
+    #[serde(default)]
+    pub funding: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -253,6 +262,14 @@ pub struct Notice {
     pub adl: Option<u8>,
     #[serde(default)]
     pub pnl: Option<i64>,
+    #[serde(default)]
+    pub funding_delta: Option<i64>,
+    #[serde(default)]
+    pub insurance: Option<i64>,
+    #[serde(default)]
+    pub rate_ppm: Option<i32>,
+    #[serde(default)]
+    pub time_ns: Option<u64>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -268,6 +285,8 @@ pub struct State {
     pub pushed: u64,
     #[serde(default)]
     pub risk: risk::Results,
+    #[serde(default)]
+    pub clearing: BTreeMap<u32, clearing::Progress>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +310,7 @@ impl State {
     pub fn apply(&mut self, delta: State) {
         self.reviews.extend(delta.reviews);
         self.risk.apply(delta.risk);
+        self.clearing.extend(delta.clearing);
         self.users.extend(delta.users);
         self.receipts.extend(delta.receipts);
         self.reports.extend(delta.reports);
@@ -330,6 +350,8 @@ pub struct Draft<'a> {
 #[derive(Debug)]
 pub enum Input {
     Risk(risk::Command),
+    Seal(u32),
+    Clear(u32, clearing::Statement, i64),
     Review(control::Review),
     Client(Request),
     Reports(Vec<MatchEvent>),
@@ -351,6 +373,7 @@ pub enum Output {
     Reviewed(control::Reviewed),
     Receipt(Receipt),
     Send(Pending, u32),
+    Wait(u32, u64),
     Done,
 }
 
@@ -522,6 +545,7 @@ impl Draft<'_> {
     }
 
     fn live_price(&self, id: u32) -> Result<Price> {
+        ensure!(!self.due(id), "settlement in progress");
         let market = self.markets.get(&id).context("unknown market")?;
         let price = market.price.context("price unavailable")?;
         price
@@ -685,6 +709,10 @@ impl Draft<'_> {
         self.changes.notices.push(Notice {
             adl,
             pnl: None,
+            funding_delta: None,
+            insurance: None,
+            rate_ppm: None,
+            time_ns: None,
             user_id: user,
             version: account.version,
             available: account.available,
@@ -803,11 +831,13 @@ impl Draft<'_> {
                         .is_some_and(|p| p.rules.contains_key(&contract_id)),
                     "invalid contract"
                 );
+                ensure!(!self.due(contract_id), "settlement in progress");
                 account.mode(contract_id, isolated)?;
                 None
             }
             Action::Margin { contract_id, delta } => {
                 let cfg = self.policy.context("risk disabled")?;
+                ensure!(!self.due(contract_id), "settlement in progress");
                 account.margin(contract_id, delta)?;
                 let source = if delta < 0 { contract_id } else { 0 };
                 if let Some(v) = account
@@ -976,6 +1006,7 @@ impl Draft<'_> {
             }
             _ => bail!("already sent"),
         }
+        ensure!(pending.cancel() || !self.due(id), "settlement in progress");
         if !pending.cancel() && !order.forced {
             let delisted = listing.is_some_and(|l| l.delisted);
             if account.locked(id) && !(self.policy.is_some() && receipt.uncertain) {
@@ -1088,6 +1119,8 @@ impl Draft<'_> {
                 self.review(r)
             }
             Input::Risk(c) => self.risk(c),
+            Input::Seal(id) => self.seal(id, None),
+            Input::Clear(id, statement, carry) => self.clear(id, statement, carry),
             Input::Client(r) => self.client(r),
             Input::Claim { key, attempt } => self.claim(key, attempt),
             Input::Reply {
@@ -1112,6 +1145,12 @@ impl Draft<'_> {
             }
             Input::Reports(events) => {
                 for event in events {
+                    let id = event.contract_id;
+                    if event.seq > self.cursor(id).map_or(0, |e| e.seq)
+                        && let Some(wait) = self.before_report(event)?
+                    {
+                        return Ok(wait);
+                    }
                     self.report(event)?;
                 }
                 Ok(Output::Done)

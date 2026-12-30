@@ -18,7 +18,7 @@
 * Binance USDⓈ-M 的 `newClientOrderId` 在活动委托中唯一，单向仓可用 `reduceOnly`。部分成交后修改到 `quantity <= executedQty` 会撤单。柜台遵循现有撮合的撤余量语义，保留原总量、累计和撤单原因。[Trade API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade) [Python connector](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/trade_api.py)
 * 模式、杠杆和标记价会影响保证金及预计强平价。资金费率有独立的周期和来源。[保证金](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margining) [强平](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations) [资金费](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) [Bybit 仓位](https://bybit-exchange.github.io/docs/v5/position) [Bybit 行情](https://bybit-exchange.github.io/docs/v5/market/tickers)
 
-本实现选取单一 USDT 全仓池、固定 10 倍和带符号的净仓。没有双向仓索引、币种选择、借贷余额、交割日、可选杠杆或多套客户端订单标识。仅实现下单保证金、逐笔手续费和已实现盈亏。本服务没有资金费率输入或定时扣费，标记价不能当成资金费率。风险阈值按当前仓位和标记价重算，不持久化预计强平价。
+使用 USDT、固定 10 倍初始杠杆和带符号的净仓。启用风控时可按合约切换逐仓。没有双向仓索引、币种选择、借贷余额、交割日、可选杠杆或多套客户端订单标识。柜台处理订单冻结、逐笔手续费和已实现盈亏，按配置处理资金费和下币清算。风险阈值按当前仓位和标记价重算，不持久化预计强平价。
 
 ## 受理与对账
 
@@ -69,6 +69,47 @@ WAL 和 Raft 复制按位置编码 MessagePack。委托受理条件依次为版�
 `POST /review/{shard}` 与镜像均要求 `x-control-token`，未配置时关闭。`key` 是分片内幂等键。`replica, term, applied` 用于确认已追平的成员与任期，`user_id, version, params` 限定账户和参数版本，`marks` 给出相关合约各自的价格版本。`scope` 为零时复核全仓，否则只复核指定合约。`round, step, freeze` 表示本轮锁定或释放。Leader 重新取价、计算权益、维持额、退出费、开仓占用和档位。冻结时禁止开新单和改单，撤销相关委托，已发送的交易等待事实回报。允许补资，释放必须在相关订单全部结束且复核安全后执行。
 
 系统账户和内部请求号在用户范围以外。`system_user(shard,shards,0)` 为手续费账户。风控写入通过相同的 `Group::submit`、`Draft` 和结果回放，保护性 IOC 不允许用户撤改。扫描策略、强平轮次、接管、保险基金及 ADL 由风控实现，单独运行柜台只提供复核和冻结原语。
+
+## 资金费与下币清算
+
+2026-12-30 核对以下官方资料。只取线性永续净仓需要的语义。链接固定到核对过的客户端提交，用于确认字段和调用。时间窗口、收费方式以各自业务规则和具体公告为准。
+
+* Hyperliquid [资金费](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) · [下币](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/delisting) · [Python SDK](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/8d8e554faf30b53be91deb69679aba4ee8cdf626/hyperliquid/info.py#L402-L451) 按小时结算，名义价值用预言机价。参考溢价与利率阻尼、按时间查询市场费率和用户资金流水的区分。验证者市场取下币前一小时现货预言机时间加权价。
+* Bybit V5 linear [资金费](https://www.bybit.com/en/help-center/article/Funding-fee-calculation) · [下币](https://www.bybit.com/common-static/compliance/legal/BYBIT/d523ae8416d8b24d90ac66e1f1de5bd3.pdf#page=9) · [pybit](https://github.com/bybit-exchange/pybit/blob/6ca5c9a7afeda8d1af764880de513ef415be2897/pybit/_v5_market.py#L154) USDT 线性仓位按标记价计费，优先用可用余额。参考[费率历史](https://bybit-exchange.github.io/docs/v5/market/history-fund-rate)的 `fundingRate`、`fundingRateTimestamp` 和合约的 `fundingInterval`（分钟）。下币规则的常规窗口为此前 30 分钟指数均价，公告可覆盖。
+* OKX V5 SWAP [资金费](https://www.okx.com/help/perps-funding-fee-mechanism) · [下币](https://www.okx.com/en-gb/help/okx-to-delist-perpetual-futures) · [Agent Trade Kit](https://github.com/okx/agent-trade-kit/blob/7abe885ca150cefc4f863f0d4b2240a5629508e9/packages/core/src/tools/market.ts#L283-L337) 按标记名义计费，区分逐仓保证金与全仓权益。[历史接口](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history)用 `realizedRate` 和 `fundingTime` 表达已结算结果。所引公告采用一小时指数均价，撤单、免额外费用、同刻免资金费。
+* Binance USDⓈ-M [资金费](https://www.binance.com/en-AE/support/faq/detail/360033525031) · [下币](https://www.binance.com/en/support/announcement/detail/1d2b6970facd470dbba6a674e1595bd4) · [Python connector](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/models/get_funding_rate_history_response_inner.py) 参考 `fundingRate`、`fundingTime`、`markPrice` 与 `fundingIntervalHours`。所引公告先自动结算持仓再移除合约。公告没有给出通用下币均价窗口。
+
+**启用**。向所有柜台节点的配置合并下列对象。示例首期为 2027-01-01 00:00 UTC，部署时换成可取得完整前一周期行情、且晚于已有成交的未来 Unix 纳秒。只启用下币清算时将 `funding` 设为空对象。没有 `clearing` 时沿用旧部署行为。`brokers`、`topic`、`partitions` 指向价格服务原始历史。时间间隔、利率和费率上限都是每合约每期配置，不从交易所自动抓取。
+
+```json
+{
+  "clearing": {
+    "brokers": "127.0.0.1:9092",
+    "topic": "perp-prices",
+    "partitions": 1,
+    "delist_window_secs": 3600,
+    "funding": {
+      "1": {
+        "first_ns": 1798761600000000000,
+        "interval_secs": 28800,
+        "interest_ppm": 100,
+        "cap_ppm": 750
+      }
+    }
+  }
+}
+```
+
+先升级撮合及价格服务，保留完整历史，再停写、追平回报、备份并同时重启柜台。保留原账本身份，首次启用时在每片固定 `clearing.meta`。节点间校验主题、分区数、TTL、窗口和费率计划。启用后禁止直接改策略或降级。旧快照缺少下币时点和撤单终点时须从原始日志恢复，不能用当前时间代替。首次配置应在目标合约停止交易前生效。
+
+**价格和金额**。柜台读取 `[T-窗口,T)` 的固定频率样本，按 `epoch,seq` 去重，核对前驱、换届和时间顺序。先核对窗前记录或前驱为零的首发记录，读到同合约首条时间达到 T 的样本才封口。至少两个有效源、正指数，资金费还要求 Live、正标记和溢价。窗口首尾及有效样本间隔须小于 TTL。跳号、冲突、历史不足或价格越界暂停处理。保留期覆盖最长窗口、故障与重放时间，下币后继续发布到时间越过 T。先恢复可核对的原始历史，再重试未确认回报。不要用现价补历史。
+
+* 资金费每 `interval_secs` 秒结一次，首期 `first_ns`。`P` 为有效 `premium_ppm` 算术平均，向零取整。`R = clamp(P + clamp(interest_ppm - P, -500, 500), -cap_ppm, cap_ppm)`，单位为每期百万分之一。用 T 前最后有效标记价计名义。正费率多付空收。按当前每张 0.001 BTC 的规格，微 USDT 变动为 `-带符号张数 × 价格 × R / 1000`。以 i128 算分子，按分片和用户编号升序加上前笔余数，舍入到最近微 USDT，正好一半向正无穷取整。余数传给下一笔，末片必须为零。超范围拒绝。全仓变动可用现金，逐仓变动该仓保证金，系统仓变动本片保险基金。新账户版本触发风控复算。
+* 下币取前 `delist_window_secs` 秒有效指数的算术均值，按报价单位四舍五入。同刻跳过资金费，早先到期的逐期补结。不产生撮合成交、手续费或公开行情。撤单回报先释放冻结，未入簿委托按未发送结束。按旧成本结清剩余仓位，释放保证金，清理相关止盈止损、风险锁和 ADL 指示。保留其他合约。系统仓损益归保险基金。启用风控时，逐仓穿仓或最后一笔全仓敞口关闭后的负现金由本片基金补足。只动用可用额度，未覆盖部分记 `results.deficit`，后续基金入账优先冲抵，合并核账时扣除缺口。
+
+**一致性**。以撮合事件时间为准，只有 T 前的成交参与当期资金费。首条跨期回报给出边界。静默时由零号片 Leader 调用 `FenceContract` 提交空撮合批次。等待 `GetContract.timestamp_ns` 达到 T 并追平此前回报，避免漏掉查询时尚未提交的批次。下币等到 `delisted_seq`。各片先提交相同的 `pending` 时间和序号，暂停该合约新增风险操作，仍处理已分配的 ADL 与确认。所有片到齐、在途 ADL 已确认且含系统仓的净张数为零后，零号片提交唯一价格和费率，后续片从前一片已提交的结果接续。每片在一条 Raft 记录里更新账户、通知和进度，跨片短时可见不同步。单片变更仍须满足 256 MiB 传输限制。切主或重启从已提交进度继续，已完成的期次不会重复入账。
+
+`GET /status/{shard}?consistent=true` 返回 `clearing[contract_id]`。`pending` 表示等待的边界，`last` 为最近一期的时间、撮合序号、是否下币、结算价、可选实收费率和最后采样版本。`remainder` 是千分之一微 USDT 单位的有符号余数。私有账户 `funding` 为累计净收付。`funding` 通知带 `time_ns, price, rate_ppm, funding_delta`。`delist` 通知对实际清仓给出 `time_ns, side, qty, price, pnl` 和可选的 `insurance` 补足额。两类通知都沿用账户版本和推送序列，不分配虚构订单号。
 
 ## 部署
 

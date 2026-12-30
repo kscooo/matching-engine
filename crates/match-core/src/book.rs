@@ -110,6 +110,8 @@ pub struct BookState {
     pub next_update_seq: u64,
     pub timestamp_ns: u64,
     recent: BTreeMap<u64, Arc<RoaringTreemap>>,
+    #[serde(default)]
+    pub delisting: Option<(u64, u64)>,
     #[serde(skip)]
     pub events: Vec<MatchEvent>,
     #[serde(skip)]
@@ -118,7 +120,11 @@ pub struct BookState {
 
 impl BookState {
     pub fn valid(&self) -> bool {
-        self.rules.valid() && self.next_seq.min(self.next_update_seq) > 0
+        self.rules.valid()
+            && self.next_seq.min(self.next_update_seq) > 0
+            && self.delisting.is_none_or(|(at, seq)| {
+                self.delisted && at <= self.timestamp_ns && seq < self.next_seq
+            })
     }
 
     pub fn reschedule(&mut self, rules: &ContractRules, expected: u64, now: u64) -> bool {
@@ -220,6 +226,7 @@ impl OrderBook {
                 rules,
                 revision: 0,
                 delisted: false,
+                delisting: None,
                 next_seq: 1,
                 next_update_seq: 1,
                 timestamp_ns: 0,
@@ -275,6 +282,9 @@ impl OrderBook {
     }
 
     pub fn delist(&mut self) {
+        if self.state.delisted {
+            return;
+        }
         self.state.delisted = true;
         for side in [Side::Bid, Side::Ask] {
             while let Some(price) = self.best(side) {
@@ -287,6 +297,10 @@ impl OrderBook {
                 self.state.publish_level(side, price, level);
             }
         }
+        self.state.delisting = Some((
+            self.state.timestamp_ns.min(self.state.rules.window().end),
+            self.state.next_seq - 1,
+        ));
         self.state.recent.clear();
         (self.nodes, self.index) = Default::default();
     }

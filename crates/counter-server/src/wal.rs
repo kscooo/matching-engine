@@ -153,6 +153,18 @@ async fn persisted(mut log: OwnedRwLockWriteGuard<RaftLog<WalTypes>>) -> io::Res
     tokio::task::spawn_blocking(move || flush(&mut log)).await?
 }
 
+pub fn pin_clearing(dir: &Path, identity: Option<&str>) -> io::Result<()> {
+    let path = dir.join("clearing.meta");
+    match fs::read_to_string(&path) {
+        Ok(stored) if Some(stored.as_str()) == identity => Ok(()),
+        Ok(_) => Err(invalid("clearing policy changed")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            identity.map_or(Ok(()), |s| persist(&path, s.as_bytes()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn check_identity(dir: &Path, identity: &[u8]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let (marker, wal) = (dir.join("group.meta"), dir.join("wal"));

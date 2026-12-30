@@ -250,6 +250,7 @@ async fn account(
                     | "available"
                     | "frozen"
                     | "realized"
+                    | "funding"
                     | "fees"
             )
         });

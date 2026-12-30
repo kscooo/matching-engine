@@ -129,6 +129,25 @@ impl ContractAdmin for ContractAdminService {
         write(raft, group_id, delist).await
     }
 
+    async fn fence_contract(
+        &self,
+        request: Request<ContractRequest>,
+    ) -> Result<Response<ContractReply>, Status> {
+        let request = request.into_inner();
+        let contract_id = request.contract_id;
+        let (group_id, raft) = match self.leader(contract_id)? {
+            Leader::Here(group_id, raft) => (group_id, raft),
+            Leader::There(mut client) => return client.fence_contract(request).await,
+        };
+        self.contract(&raft, contract_id).await?;
+        let fence = RaftPayload::Batch {
+            contract_id,
+            timestamp_ns: unix_ns(),
+            commands: Vec::new(),
+        };
+        write(raft, group_id, fence).await
+    }
+
     async fn get_contract(
         &self,
         request: Request<ContractRequest>,

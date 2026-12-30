@@ -57,7 +57,9 @@ The listing service informs matching, the gateway and market data separately. [C
 
 The window is `[open_at_ns, close_at_ns)`, open immediately and indefinitely by default. Pending books accept subscriptions. The leader checks on enqueue and batching. Replicas recheck log time and return `ContractNotOpen` outside the window. The leader checks expiry every 100 ms, logs delistings and catches up after restart or failover. Rescheduling can invalidate a queued expiry.
 
-Expiry sets `CLOSING` until all orders are canceled, then `DELISTED`. Emergency `DelistContract` also works before opening. Expect one `ContractDelisted` cancellation per resting order. Consume through the final `last_seq` to confirm the book is empty. Other contracts in the group wait. Relisting or changing rules needs a new ID.
+`GetContract.timestamp_ns` gives the monotonic time already applied to the book. For funding on a quiet market the counter calls `FenceContract`. The matching leader timestamps and commits an empty batch. Later events are at least that recent. Retries advance neither the report sequence nor the listing revision. No orders, trades or depth updates are emitted.
+
+Expiry sets `CLOSING` until all orders are canceled, then `DELISTED`. Emergency `DelistContract` also works before opening. Expect one `ContractDelisted` cancellation per resting order. The first delisting persists the earlier of the scheduled and actual stop as `delisted_at_ns`, and the sequence after all cancellations as `delisted_seq`. Read both via `GetContract`. Later rejections only advance `last_seq`. Consume through the cancellation boundary before [closing residual positions](crates/counter-server/DESIGN.md#funding-and-delisting). Other contracts in the group wait. Relisting or changing rules needs a new ID.
 
 ## Order book
 

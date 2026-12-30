@@ -11,6 +11,8 @@ The gateway resolves `Authorization: Bearer <session>` through a protected local
 3. `change` supplies updated balances, fees, affected order and position. `qty` is the total and `filled` the cumulative amount. `fill` contains only this user's execution price, size, maker flag, timestamp, contract sequence, fee and realized PnL. Other reports use `event_seq`. `event` distinguishes request actions, resting acknowledgements, amendments and locks. `end` indicates a terminal order and may accompany the last fill. Use the counter's units and parse 64-bit numbers losslessly. A trusted history reader can join hot and archived records.
 4. The gateway validates identity, shard, version continuity and heartbeats. Both levels have 256-entry broadcast buffers. Slow connections, gaps, lost upstream or quorum loss require reconnect and reconciliation. Push is transient. Network writes cannot block consensus.
 
+[Clearing](../counter-server/DESIGN.md#funding-and-delisting) uses the same version sequence. Snapshot `funding` is cumulative. A `funding` event reports signed `funding_delta` in micro-USDT for a single period. A `delist` close reports lots, PnL and any insurance coverage. Both omit execution IDs. Reconcile against a fresh snapshot on reconnect.
+
 [Bybit’s client](https://github.com/bybit-exchange/pybit/blob/6ca5c9a7afeda8d1af764880de513ef415be2897/pybit/_websocket_stream.py#L396-L424) tracks unsubscribe acknowledgements by request ID for individual topics. Each upstream socket here serves one user. A disconnect leaves the other sessions subscribed. The last disconnect closes the upstream socket, so this protocol needs no topic selector or unsubscribe exchange.
 
 ## Configuration

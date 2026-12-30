@@ -31,6 +31,7 @@ message Price {
   optional sint64 mark_price = 6;
   PriceStatus status = 7;
   uint32 valid_sources = 8;
+  optional sint32 premium_ppm = 9;
 }
 
 service LocalMarket {

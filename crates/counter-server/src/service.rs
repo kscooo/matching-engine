@@ -205,7 +205,7 @@ async fn status(State(app): State<App>, Path(id): Path<Shard>, Query(q): Query<R
         json!({"shard":id,"shards":g.shards,"node":app.config.node,"leader":metrics.current_leader,"term":metrics.current_term,
         "applied":inner.applied.map_or(0,|v|v.index),"snapshot":metrics.snapshot.map(|v|v.index),
         "purged":metrics.purged.map(|v|v.index),"reports":reports,"feeds":inner.feeds.len(),
-        "archived":inner.state.archived,"pushed":inner.state.pushed}),
+        "archived":inner.state.archived,"pushed":inner.state.pushed,"clearing":inner.state.clearing}),
     ))
 }
 
@@ -220,13 +220,30 @@ async fn reports(State(app): State<App>, Path(id): Path<Shard>, body: Bytes) -> 
         settlement::check(&mut inner.state.cursors(), &events).map_err(invalid)?;
     }
     for batch in events.chunks(128) {
-        if let Err(e) = g
-            .submit(Input::Reports(batch.to_vec()))
-            .await
-            .map_err(unavailable)?
-        {
-            tracing::error!(contract=batch[0].contract_id,first_seq=batch[0].seq,%e,"settlement stopped");
-            return Err(invalid(e));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match g
+                .submit(Input::Reports(batch.to_vec()))
+                .await
+                .map_err(unavailable)?
+            {
+                Ok(Output::Wait(id, time)) => {
+                    tokio::time::timeout_at(deadline, async {
+                        while g.raft.as_leader().is_ok()
+                            && !crate::clearing::can_resume(g, id, time)
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .map_err(unavailable)?;
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    tracing::error!(contract=batch[0].contract_id,first_seq=batch[0].seq,%e,"settlement stopped");
+                    return Err(invalid(e));
+                }
+            }
         }
     }
     Ok(Json(json!({"shard":id,"applied":*g.sm.progress.borrow()})))

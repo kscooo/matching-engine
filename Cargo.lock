@@ -485,6 +485,7 @@ dependencies = [
  "openraft",
  "parking_lot",
  "price-api",
+ "prost",
  "raft-log",
  "rdkafka",
  "reqwest",

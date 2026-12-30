@@ -16,7 +16,7 @@ The scope is a single USDT collateral pool, fixed 10x leverage and one signed ne
 * Binance USDⓈ-M supports `reduceOnly` in one-way mode and scopes `newClientOrderId` uniqueness to open orders. Its amendment rule cancels the remainder if the new total is at or below the executed quantity. The matching engine here follows this cancellation outcome, retaining the old total and the actual fills. [Trade API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade) [Python connector](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/trade_api.py)
 * Leverage, collateral scope and mark affect maintenance and estimated liquidation levels. Funding has its own source and schedule. [Margin](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margining) [Liquidations](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations) [Funding](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) [Bybit positions](https://bybit-exchange.github.io/docs/v5/position) [Bybit ticker](https://bybit-exchange.github.io/docs/v5/market/tickers)
 
-There is no product selector, hedge index, borrowing, expiry, variable leverage or currency routing. The ledger settles fees and realized PnL. There is no rate input or periodic funding transfer. Review recomputes the threshold using current positions and marks. An indicative liquidation price is not stored.
+There is no product selector, hedge index, borrowing, expiry, variable leverage or currency routing. The ledger settles fees and realized PnL. Configure clearing for funding and delistings. Review recomputes the threshold using current positions and marks. An indicative liquidation price is not stored.
 
 ## Admission and reconciliation
 
@@ -67,6 +67,47 @@ Use `counter-margin` for pure arithmetic. Subscribe to `Machine.updates` before 
 Both the mirror and `POST /review/{shard}` require `x-control-token` and are disabled without it. `key` deduplicates a proposal per shard. `replica, term, applied` fence the learner. `user_id, version, params` select an account and parameter version. `marks` specifies each relevant contract's price version. `scope` zero selects the cross pool, otherwise a single contract. `round, step, freeze` control locking and release. The leader recomputes equity, maintenance, exit fees, opening holds and tiers. Freeze blocks placements and amendments and queues cancellations. Sent orders await actual reports. Top-ups remain possible. Release requires completed orders and a safe recheck.
 
 System wallets and internal request IDs have separate ranges. `system_user(shard,shards,0)` receives fees. Risk writes enter the same `Group::submit`, `Draft` and result replay. User cancellation and amendment cannot change protected IOC orders. Scanner policy, liquidation rounds, takeover, insurance and ADL are separate risk responsibilities.
+
+## Funding and delisting
+
+Reviewed on 2026-12-30 for linear perpetual net positions. Linked client revisions establish field encoding and calls. Venue rules and individual announcements determine payment and settlement terms.
+
+* Hyperliquid [funding](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) · [delisting](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/delisting) · [Python SDK](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/8d8e554faf30b53be91deb69679aba4ee8cdf626/hyperliquid/info.py#L402-L451) Hourly payments use oracle notional. Borrow the premium and interest dampener and distinguish rates from user cash flows. Validator-operated markets use a one-hour spot oracle TWAP before removal.
+* Bybit V5 linear [funding](https://www.bybit.com/en/help-center/article/Funding-fee-calculation) · [delisting](https://www.bybit.com/common-static/compliance/legal/BYBIT/d523ae8416d8b24d90ac66e1f1de5bd3.pdf#page=9) · [pybit](https://github.com/bybit-exchange/pybit/blob/6ca5c9a7afeda8d1af764880de513ef415be2897/pybit/_v5_market.py#L154) USDT contracts use mark notional and available cash first. Map [history](https://bybit-exchange.github.io/docs/v5/market/history-fund-rate) fields `fundingRate` and `fundingRateTimestamp` and instrument `fundingInterval` in minutes. Contract rules use a preceding 30-minute index average unless the announcement overrides it.
+* OKX V5 SWAP [funding](https://www.okx.com/help/perps-funding-fee-mechanism) · [delisting](https://www.okx.com/en-gb/help/okx-to-delist-perpetual-futures) · [Agent Trade Kit](https://github.com/okx/agent-trade-kit/blob/7abe885ca150cefc4f863f0d4b2240a5629508e9/packages/core/src/tools/market.ts#L283-L337) Mark notional with isolated margin or cross equity. [History](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history) distinguishes `realizedRate` at `fundingTime`. The linked notice cancels orders, averages an hour of index prices and waives settlement charges and coincident funding.
+* Binance USDⓈ-M [funding](https://www.binance.com/en-AE/support/faq/detail/360033525031) · [delisting](https://www.binance.com/en/support/announcement/detail/1d2b6970facd470dbba6a674e1595bd4) · [Python connector](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/models/get_funding_rate_history_response_inner.py) Map `fundingRate`, `fundingTime`, `markPrice` and `fundingIntervalHours`. The linked notice settles residual positions before removal and specifies no universal index window.
+
+**Activation**. Merge this example into every counter node. Replace the example first payment at 2027-01-01 00:00 UTC with a future Unix nanosecond timestamp after existing fills and a full period of price history. An empty `funding` map enables delisting alone. Omitting `clearing` preserves legacy behavior. Use the raw price topic, broker addresses and partition count of the price publisher. The operator sets interest and caps per contract and period.
+
+```json
+{
+  "clearing": {
+    "brokers": "127.0.0.1:9092",
+    "topic": "perp-prices",
+    "partitions": 1,
+    "delist_window_secs": 3600,
+    "funding": {
+      "1": {
+        "first_ns": 1798761600000000000,
+        "interval_secs": 28800,
+        "interest_ppm": 100,
+        "cap_ppm": 750
+      }
+    }
+  }
+}
+```
+
+Upgrade matching and price publishers first. Preserve history, pause writes, drain reports, back up and restart counter nodes together. Keep the ledger identity. First activation pins `clearing.meta` per shard. Peers check topic, partition count, TTL, window and funding schedules. Changes and downgrades require migration. An older terminal snapshot without the original cutoff and cancellation boundary needs recovery from original logs. Enable clearing before stopping the target contract.
+
+**Pricing and amounts**. Read fixed-cadence observations in `[T - window, T)`. Deduplicate by epoch and sequence and verify predecessor, term changes and monotonic time. Require a preceding record before the window or the original first record with a zero predecessor. Require the first record for the contract at or after T to close the window. Require two valid sources and positive index. Funding also requires Live, a positive mark and premium. Gaps between usable samples and at both edges must be shorter than TTL. Sequence holes, conflicts, insufficient history and invalid fixings stop processing. Retain history for the longest window plus outage and replay time. Keep publishing through T. Restore verifiable history before retrying unacknowledged reports. Current prices cannot replace historical evidence.
+
+* Funding starts at `first_ns` and repeats every `interval_secs` seconds. Truncate the arithmetic mean P of valid `premium_ppm` values toward zero. The signed rate in ppm per period is `R = clamp(P + clamp(interest_ppm - P, -500, 500), -cap_ppm, cap_ppm)`. Use the last valid pre-T mark. Longs pay shorts for positive rates. At 0.001 BTC per lot, transfer `-signed_lots × mark × R / 1000` micro-USDT. Accumulate the numerator in i128 with the preceding remainder in ascending shard and user order. Round to the nearest micro-USDT with ties toward positive infinity. Carry the remainder forward and require zero at the final shard. Reject overflow. Apply cash to the cross wallet, isolated margin or the shard insurance fund for system positions. Risk observes the new account version.
+* Average valid index samples over `delist_window_secs` seconds and round to the nearest quote unit, ties up. Settle older funding periods first and skip coincident funding. No matching trade, commission or public print is generated. Apply cancellation reports and retire unsent placements. Close residual lots against their cost basis, release margin, clear relevant stops, locks and ADL levels and preserve other markets. Post system PnL to local insurance. With risk enabled, cover an isolated shortfall or negative cash after the final cross exposure closes from unreserved insurance. Record uncovered losses in `results.deficit`, offset them with future fund receipts and deduct outstanding debt on consolidation.
+
+**Consistency**. Include only executions before T in funding. The first post-cut report identifies the boundary. On a quiet market the leader of shard zero calls `FenceContract` to commit an empty matching batch. Require the applied matching time in `GetContract.timestamp_ns` to reach T and the counter to consume the pre-cut reports. A read of the current sequence alone can miss a batch awaiting commit. Delisting waits for `delisted_seq`. Each shard commits the same pending time and sequence, pauses new risk operations on the contract and completes outstanding ADL tasks and confirmations. Once all shards are ready, no ADL is in flight and net lots including system positions sum to zero, shard zero commits one fixing. Subsequent shards use the preceding committed result. Accounts, notifications and progress share one Raft entry per shard. Visibility can lag across shards. Each shard update must fit the 256 MiB transport limit. Elections and restarts resume from committed progress.
+
+Read `clearing[contract_id]` from `GET /status/{shard}?consistent=true`. `pending` identifies a waiting boundary. `last` holds the latest time, matching sequence, delisting flag, price, optional realized rate and final sample version. `remainder` is signed thousandths of a micro-USDT. Private account `funding` is cumulative net receipts. A `funding` change contains `time_ns, price, rate_ppm, funding_delta`. A `delist` close carries `time_ns, side, qty, price, pnl` and optional `insurance` coverage. Both use the existing account version and push sequence without synthetic order IDs.
 
 ## Deployment
 

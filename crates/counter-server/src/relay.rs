@@ -16,7 +16,7 @@ use crate::consensus::Group;
 use crate::ledger::{Delivery, Input, Key, Listing, Markets, Output, Pending};
 use crate::{Config, now};
 
-fn channels(urls: &[String]) -> Result<Vec<Channel>> {
+pub(super) fn channels(urls: &[String]) -> Result<Vec<Channel>> {
     urls.iter()
         .map(|url| {
             Ok(Endpoint::from_shared(url.clone())?
@@ -33,7 +33,12 @@ pub fn watch(config: Arc<Config>, markets: Arc<RwLock<Markets>>) -> Result<()> {
     }
     let wait = Duration::from_millis(config.ttl_ms);
     for (&contract_id, &ceiling) in &config.contracts {
-        markets.write().entry(contract_id).or_default();
+        let mut market = crate::ledger::Market::default();
+        if let Some(cfg) = &config.clearing {
+            market.funding = cfg.funding.get(&contract_id).copied();
+            market.clearing = true;
+        }
+        markets.write().insert(contract_id, market);
         let targets = admin.clone();
         let store = markets.clone();
         tokio::spawn(async move {
@@ -54,7 +59,9 @@ pub fn watch(config: Arc<Config>, markets: Arc<RwLock<Markets>>) -> Result<()> {
                             open_at_ns: rules.open_at_ns,
                             close_at_ns: rules.close_at_ns,
                             delisted,
+                            delisting: info.delisted_at_ns.zip(info.delisted_seq),
                             last_seq: info.last_seq,
+                            timestamp_ns: info.timestamp_ns,
                             ceiling,
                             checked_ns,
                         };

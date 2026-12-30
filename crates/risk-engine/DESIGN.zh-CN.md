@@ -13,7 +13,7 @@
 | OKX V5 [SWAP](https://www.okx.com/docs-v5/en/) · [强平条件](https://www.okx.com/en-gb/help/how-to-calculate-the-price-what-are-the-conditions-for-strong-flat) · [官方 CLI](https://github.com/okx/agent-trade-kit/blob/7abe885ca150cefc4f863f0d4b2240a5629508e9/packages/cli/src/commands/swap.ts) | 参考净仓 pos、mgnMode、markPx、估计 liqPx，保留撤单后重算。全仓存在多个价格变量，不存单一强平价。|
 | Binance USDⓈ-M [风险处置](https://www.binance.com/en/support/faq/detail/360033525271) · [交易接口](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade) · [官方 connector](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/models/position_information_v3_response_inner.py) | positionAmt 对应带符号净仓。保留限价保护、破产价接管和基金损益，账户决策放在柜台。|
 
-同一用户只保留一个 client_id 命名空间，复用柜台的订单、撤改、成交序号与幂等校验。强平使用现有限价 IOC。reduce_only 预占已有仓位，禁止反向开仓。条件单仅支持按标记价触发的限价止盈或止损。未接入资金费率结算，不能用标记价差充当资金费。与周期资金费的区别见[资金费规则](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)。
+同一用户只保留一个 client_id 命名空间，复用柜台的订单、撤改、成交序号与幂等校验。强平使用现有限价 IOC。reduce_only 预占已有仓位，禁止反向开仓。条件单仅支持按标记价触发的限价止盈或止损。[柜台](../counter-server/DESIGN.zh-CN.md#资金费与下币清算)将资金费计入逐仓保证金或全仓现金。扫描器按新账户版本重新求解。与周期资金费的区别见[资金费规则](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding)。
 
 ## 计量与筛选
 
@@ -34,7 +34,7 @@ Leader 校验成员身份、复制进度和 ReadIndex。追平的副本获得写
 1. 每个范围至多一个 Round。写入锁、清掉范围内待触发单，撤销能确认未投递的委托并排队撤其余订单。未知投递先走柜台原有对账。允许补保、撤单和在途结算，禁止增加风险。等到全部普通单、撤改单和本轮 IOC 的终态入账才重新求解。
 2. 优先选 liquidity 较高的可降档腿，同值按合约号。上限按标记价换算，余仓向下取整到 step，单次减量受 liquidity 限制。它是配置的切片上限，真实可成交量由订单簿决定。破产保护价按卖出除以 1 减费率后向上取 tick，买入除以 1 加费率后向下取 tick。成交改善归用户，逐仓剩余保证金保留实结盈亏并扣费。零成交标记该轮该腿已尝试，部分成交按实际重新求解。
 3. 权益非正或没有可降档腿时同一提交逐腿转交同片系统子账户。以池总名义 T 和权益 E 按名义比例分摊，多空破产价为 mark × (T − sign(lots) × E) / T。多仓向上，空仓向下取 tick，尾差留用户。逐仓退化为按成本和保证金求解。超出正报价域时约束到价格边界，仍不能保护账户则整笔拒绝并保留冻结。转移前后净仓不变，系统以破产价建成本，无虚构撮合成交。
-4. 每片独立资本额度，子账户 0 收手续费，1 为保险基金，其余按接管批次隔离。首次激活将配置的本片初始资本入账一次。基金可用额与冻结额沿用柜台账户，合并余额为各片两项之和。逐笔损益在同片直接归集，不跨片借用额度。每批 Ready 在盘口下单前预留整笔最坏逆差与逐张 taker 费。Book 期间只有一个受保护 IOC，逐笔按实际释放预留并把盈亏扣费后转入基金，终态释放未成交余量。价带从 band_bps 起最多倍增到 10000，试完最宽档等待标记变化。低于预留需求或触及 red_line 转 Adl。未确认的盘口余量不会进入 ADL。详见 [ADL](../adl-service/DESIGN.zh-CN.md)。
+4. 每片独立资本额度，子账户 0 收手续费，1 为保险基金，其余按接管批次隔离。首次激活将配置的本片初始资本入账一次。基金可用额与冻结额沿用柜台账户，合并余额为各片两项之和扣除各片 `results.deficit`。逐笔损益在同片直接归集，不跨片借用额度。每批 Ready 在盘口下单前预留整笔最坏逆差与逐张 taker 费。Book 期间只有一个受保护 IOC，逐笔按实际释放预留并把盈亏扣费后转入基金，终态释放未成交余量。价带从 band_bps 起最多倍增到 10000，试完最宽档等待标记变化。低于预留需求或触及 red_line 转 Adl。未确认的盘口余量不会进入 ADL。详见 [ADL](../adl-service/DESIGN.zh-CN.md)。
 
 私推沿用用户版本。margin_warning、margin_safe、freeze、release、liquidation_ioc 表达风险变化。全仓范围省略合约号。takeover 与 adl_close 携带合约、减仓方向、实际 qty、price、pnl 和新仓位，无订单号和撮合 fill。每腿各有通知，同一提交可包含多个连续版本。断线按网关账户快照重建 risk 中的逐仓集合、条件单、预警和灯级。内部状态与提案端点仅供受信服务访问。启用 risk 会更改集群指纹，必须一致部署。旧集群不得直接换配置重用数据目录。
 
