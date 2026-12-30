@@ -23,14 +23,23 @@ Each shard partitions candidates at the requested page limit and sorts only the 
 
 ## Recovery contract
 
-1. In Adl, the source leader checks contract, side, price version, open exposure and book finality. It persists InFlight before publication. task_id combines source shard, batch and attempt number. Persist source and target shards and accounts, candidate version, contract, signed system lots, takeover price and parameter version. The opposite side follows from the sign. At most one outstanding task per batch. Wait for its terminal before using the rest.
-2. The source relay sends the committed task to Kafka. The independent counter-adl-relay calls /risk/task on the destination. Its leader checks current side, locks, reservations and profit at that price. Position changes can reduce the executable quantity. Release margin and allocate cost only on actual lots. No matching fee. Commit the full task, actual lots, pnl and target log_index even for zero. An identical delivery returns that original terminal. A changed payload for the same key fails.
+1. In Adl, the source leader checks contract, side, price version, open exposure and book finality. It persists InFlight before publication. task_id combines source shard, batch and attempt number. Persist source and target shards and accounts, candidate version, contract, signed system lots, takeover price, parameter version and the last funding cut in nanoseconds (absent before the first settlement). The opposite side follows from the sign. At most one outstanding task per batch. Wait for its terminal before using the rest.
+2. The source counter publishes the committed task to Kafka. The adl-service instance owning the destination partition calls /risk/task. The destination leader checks the funding cut, current side, locks, reservations and profit at that price. Position changes can reduce the executable quantity. Release margin and allocate cost only on actual lots. No matching fee. Commit the full task, actual lots, pnl and target log_index even for zero. An identical delivery returns that original terminal. A changed payload for the same key fails.
 3. Publish the receipt under the same key to the source partition and call /risk/ack. Verify task equality and quantity bounds, close actual lots at basis and store the confirmation. Only then select for the remainder, excluding processed candidate versions. Until then, only retry the same task. Both terminals and pending work survive snapshots. Commit offsets only after the next hop succeeds. Between commits, reconcile the transient open-interest difference using destination actuals awaiting source confirmation.
 4. Invalid prices stop new assignments. Locked tasks can finish at their fixed price. A broker outage leaves exposure and assignments intact. Monitor /risk/state/{shard}, /status/{shard}, queue lag and uncovered batches. Resume with the same directories, topology and topic. Deduplication records currently have no expiry.
 
 ## Deployment
 
-Use one dedicated access-controlled topic with a partition per user shard. The partition number is the destination shard. The worker assigns one consumer per partition and uses the topic as its offset group. Configure one active relay per cluster. Restarting it may redeliver uncommitted work. Protect service transport and restrict internal endpoints including the x-risk-token header. Provide actual random tokens and broker settings through protected configuration files.
+Run one `adl-service` process per instance. Two routing rules apply.
+
+- Route /summary and /select for a contract to one active endpoint covering that contract. For failover, switch both paths to a replica with the same coverage. Summaries and holds rebuild in memory. Without a route, new selections wait. Kafka ownership does not move HTTP routes.
+- Every instance must reach all voting counters. Use the same dedicated topic, shard count, token and cluster. The destination user shard selects the partition, including for contracts outside the local ranking set. The task goes to the target shard and its receipt to the source shard. Keep exactly one partition per shard.
+
+Each process waits for partition leaders, validates the count and subscribes once. The topic name remains the group ID. The consumer refreshes metadata every second by default. The [Kafka group](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html) uses classic range assignment. Each partition has one owner in a stable group. Grant the service permission to describe its group. An empty assignment triggers a group check once the group stabilizes. Rejoin if there are enough partitions for every member or if all members received the same assignment. Otherwise the surplus member stays idle until the next rebalance and can still serve rankings. Stop all previous manual consumers before switching. Preserve the topic, keys, message format and committed offsets. A missing offset starts at the earliest retained record.
+
+Pause only the current partition and keep polling the group. Request a task offset commit after Kafka acknowledges the matching receipt. Request a receipt offset commit only after /risk/ack returns true. On [rebalance](https://docs.rs/rdkafka/0.40.0/rdkafka/consumer/trait.ConsumerContext.html), cancel old retries and clear pauses. A crash requires group failure detection and reassignment. The new owner resumes from committed offsets. An outstanding RPC, a failed asynchronous commit or a lost response can cause replay. The counters deduplicate by task ID and payload, including zero fills. Never release the source reservation on a timeout.
+
+Restrict access to the topic, internal endpoints and x-risk-token. Supply real tokens and broker settings through protected configuration files. Monitor consumer lag, group membership and commit failures.
 
 This example shows the risk object added to each counter node for one contract, three voters, two learners and two user shards. All contracts in the counter must have rules and an ADL route. fund and red_line are per-shard micro-USDT. version identifies the rule set. band_bps bounds the first system IOC. lease_ms bounds scanner authority. ttl_ms in the ADL service bounds mark age and should match the counter price budget.
 
@@ -53,20 +62,14 @@ This example shows the risk object added to each counter node for one contract, 
 }
 ```
 
-Use adl.json for selection and relay.json for counter delivery. The addresses must match the configured nonvoters and voters respectively.
+Use one adl.json per instance. Set scanners to learner URLs and peers to voting counter addresses.
 
 ```json
 {
   "listen": "127.0.0.1:8530", "contracts": [1], "shards": 2, "k": 32,
   "scanners": ["http://127.0.0.1:8404","http://127.0.0.1:8407"],
-  "ttl_ms": 1000, "token": "<internal-token>"
-}
-```
-
-```json
-{
   "peers": ["127.0.0.1:8401","127.0.0.1:8402","127.0.0.1:8403"],
-  "shards": 2, "token": "<internal-token>",
+  "ttl_ms": 1000, "token": "<internal-token>",
   "queue": {"topic": "perp-adl", "client": {"bootstrap.servers": "127.0.0.1:9092"}}
 }
 ```
@@ -76,6 +79,5 @@ Build at the workspace root. Run each service separately. Start matching, prices
 ```sh
 cargo build --locked --release --bins -p counter-server -p adl-service -p private-gateway
 target/release/adl-service adl.json
-target/release/counter-adl-relay relay.json
 target/release/counter-server node.json
 ```

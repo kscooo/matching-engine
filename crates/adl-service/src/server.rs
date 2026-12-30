@@ -22,6 +22,8 @@ pub struct Config {
     pub listen: SocketAddr,
     pub contracts: BTreeSet<u32>,
     pub shards: u16,
+    pub peers: Vec<SocketAddr>,
+    pub queue: crate::queue::Queue,
     pub scanners: Vec<String>,
     pub token: String,
     pub ttl_ms: u64,
@@ -220,6 +222,9 @@ async fn select(
 pub async fn run(config: Config) -> Result<()> {
     ensure!(
         !config.token.is_empty()
+            && !config.peers.is_empty()
+            && !config.queue.topic.is_empty()
+            && !config.contracts.is_empty()
             && config.shards > 0
             && !config.scanners.is_empty()
             && (1..=1024).contains(&config.k)
@@ -230,14 +235,17 @@ pub async fn run(config: Config) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .build()?;
+    let state = Arc::new(Service {
+        config,
+        client,
+        cache: Default::default(),
+    });
     let app = Router::new()
         .route("/summary", post(push))
         .route("/select", post(select))
-        .with_state(Arc::new(Service {
-            config,
-            client,
-            cache: Default::default(),
-        }));
-    axum::serve(listener, app).await?;
-    Ok(())
+        .with_state(state.clone());
+    tokio::select! {
+        result = axum::serve(listener, app) => Ok(result?),
+        result = tokio::spawn(async move { crate::relay::run(&state.config).await }) => result?,
+    }
 }

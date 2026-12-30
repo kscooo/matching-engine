@@ -10,11 +10,15 @@ dependencies = [
  "axum",
  "futures",
  "parking_lot",
+ "rdkafka",
  "reqwest",
  "risk-engine",
+ "rmp-serde",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

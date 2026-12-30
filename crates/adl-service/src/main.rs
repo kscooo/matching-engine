@@ -1,5 +1,6 @@
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().init();
     let path = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("provide an ADL config file"))?;

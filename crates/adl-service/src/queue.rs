@@ -6,7 +6,30 @@ use rdkafka::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::risk::{Ack, Task};
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Task {
+    pub task_id: String,
+    pub batch: u64,
+    pub source: u16,
+    pub system: u64,
+    pub target: u16,
+    pub user_id: u64,
+    pub version: u64,
+    pub contract_id: u32,
+    pub lots: i64,
+    pub price: i64,
+    pub params: u32,
+    #[serde(default)]
+    pub funded_at_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ack {
+    pub task: Task,
+    pub actual: u64,
+    pub pnl: i64,
+    pub log_index: u64,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

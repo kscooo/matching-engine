@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use consensus::{Group, Machine, Raft};
 use ledger::{Markets, Shard};
 
-pub mod adl;
+pub use adl_service::queue as adl;
 mod clearing;
 mod consensus;
 pub mod ledger;

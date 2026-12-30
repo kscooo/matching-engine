@@ -7,6 +7,7 @@ use risk_engine::{
 
 use super::control::{INTERNAL, SYSTEM, system_user};
 use super::*;
+pub use crate::adl::{Ack, Task};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,31 +85,6 @@ pub struct Controls {
     pub conditions: BTreeMap<u64, Condition>,
     pub warnings: BTreeSet<u32>,
     pub adl: BTreeMap<u32, u8>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Task {
-    pub task_id: String,
-    pub batch: u64,
-    pub source: Shard,
-    pub system: u64,
-    pub target: Shard,
-    pub user_id: u64,
-    pub version: u64,
-    pub contract_id: u32,
-    pub lots: i64,
-    pub price: i64,
-    pub params: u32,
-    #[serde(default)]
-    pub funded_at_ns: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Ack {
-    pub task: Task,
-    pub actual: u64,
-    pub pnl: i64,
-    pub log_index: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

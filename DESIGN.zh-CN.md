@@ -8,7 +8,7 @@
 
 [行情](crates/market-service/DESIGN.zh-CN.md)从 Learner 恢复快照与增量。[聚合规则](crates/market-core/DESIGN.zh-CN.md)同时供实时查询和[异步落库](crates/bar-writer/DESIGN.zh-CN.md)使用。[公推](crates/public-gateway/DESIGN.zh-CN.md)只发布公开数据。[私推](crates/private-gateway/DESIGN.zh-CN.md)按授权用户传递账户变化。接管和[自动减仓](crates/adl-service/DESIGN.zh-CN.md)属于内部账务，不写入公开成交。
 
-柜台结算与 ADL 中继均禁用自动提交、自动存储位点和自动建主题。收到 Kafka 分区暂不可见错误时等待元数据传播，首次错误后持续报错达到 30 秒则退出。其他错误直接上报。结算消费组在唯一的分区可见前加入时，可能没有报错却拿到空分配。结算进程默认每秒刷新主题元数据，分区可见后重新分配。显式配置的 `topic.metadata.refresh.interval.ms` 优先。只有业务完成后才请求提交位点。分片应用位置、撮合事件号、深度更新号、价格任期与 Kafka 位点分别验证。
+柜台结算与 ADL 消费端均禁用自动提交、自动存储位点和自动建主题。[adl-service](crates/adl-service/DESIGN.zh-CN.md#部署) 提供选人接口，在分区 Leader 可见后加入同一个投递消费组。柜台结算遇到主题或分区暂不可见时最多重试 30 秒，其他接收错误直接上报。结算消费组在唯一的分区可见前加入时，可能没有报错却拿到空分配。结算进程默认每秒刷新主题元数据，分区可见后重新分配。显式配置的 `topic.metadata.refresh.interval.ms` 优先。只有业务完成后才请求提交位点。分片应用位置、撮合事件号、深度更新号、价格任期与 Kafka 位点分别验证。
 
 结算进程每两秒检查一次本地分配。遇到空分配时查询消费组，协调器确认组已稳定、只有一个成员且本地复查仍为空时，退出再订阅。这可以修复建分区期间各 broker 元数据不一致导致的空分配，多成员组中的待机进程不会触发这一操作。恢复需要查询消费组的权限。查询失败时记录错误并继续消费。该操作不推进位点。
 
