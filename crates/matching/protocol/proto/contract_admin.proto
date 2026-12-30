@@ -6,6 +6,7 @@ import "market_data.proto";
 
 service ContractAdmin {
   rpc ListContract(ListContractRequest) returns (ContractReply);
+  rpc SetFundingInterval(SetFundingIntervalRequest) returns (ContractReply);
   rpc DelistContract(ContractRequest) returns (ContractReply);
   rpc GetContract(ContractRequest) returns (ContractInfo);
   rpc FenceContract(ContractRequest) returns (ContractReply);
@@ -15,6 +16,13 @@ message ListContractRequest {
   uint32 contract_id = 1;
   ContractRules rules = 2;
   uint64 expected_revision = 3;
+}
+
+message SetFundingIntervalRequest {
+  uint32 contract_id = 1;
+  uint64 expected_revision = 2;
+  uint64 after_ns = 3;
+  uint32 interval_secs = 4;
 }
 
 enum ContractStatus {
@@ -34,6 +42,8 @@ message ContractInfo {
   optional uint64 delisted_at_ns = 6;
   optional uint64 delisted_seq = 7;
   uint64 timestamp_ns = 8;
+  optional uint64 next_funding_ns = 9;
+  optional uint32 pending_interval_secs = 10;
 }
 
 message ContractReply {
@@ -55,4 +65,12 @@ message ContractRules {
   map<uint64, uint32> max_open_orders_by_user = 10;
   uint64 open_at_ns = 11;
   optional uint64 close_at_ns = 12;
+  FundingSchedule funding = 13;
+}
+
+message FundingSchedule {
+  uint64 first_ns = 1;
+  uint32 interval_secs = 2;
+  sint32 interest_ppm = 3;
+  sint32 cap_ppm = 4;
 }

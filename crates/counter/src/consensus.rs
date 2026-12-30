@@ -442,6 +442,7 @@ impl Group {
                 policy: self.risk.policy.as_ref(),
                 term: leader.term,
                 base: state,
+                active_batches: &inner.batches,
                 changes,
                 markets: &markets,
                 shard: self.shard,

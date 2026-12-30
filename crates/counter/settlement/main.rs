@@ -15,6 +15,7 @@ use serde::Deserialize;
 struct Settings {
     peers: Vec<SocketAddr>,
     shards: u16,
+    shard: Option<u16>,
     client: BTreeMap<String, String>,
     topic: String,
 }
@@ -27,6 +28,10 @@ async fn main() -> Result<()> {
         .client
         .entry("topic.metadata.refresh.interval.ms".into())
         .or_insert_with(|| "1000".into());
+    ensure!(
+        config.shard.is_none_or(|id| id < config.shards),
+        "invalid target shard"
+    );
     let settlement = Settlement::new(config.peers, config.shards)?;
     let group = config
         .client
@@ -68,7 +73,12 @@ async fn main() -> Result<()> {
         };
         ensure!(record.partition() == 0, "unexpected partition");
         let body = record.payload().context("empty report")?;
-        settlement.deliver(Bytes::copy_from_slice(body)).await?;
+        let body = Bytes::copy_from_slice(body);
+        if let Some(id) = config.shard {
+            settlement.deliver_to(id, body).await?;
+        } else {
+            settlement.deliver(body).await?;
+        }
         consumer.commit_message(&record, CommitMode::Sync)?;
     }
 }

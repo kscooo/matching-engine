@@ -245,7 +245,7 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
     }
     relay::watch(config.clone(), markets)?;
     if voter && let Some(cfg) = &config.clearing {
-        clearing::start(cfg.clone(), groups.clone(), relay::channels(&config.admin)?);
+        clearing::start(cfg.clone(), groups.clone());
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let risk = risk_runtime::router(config.clone(), groups.clone())?;

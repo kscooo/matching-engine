@@ -74,7 +74,7 @@ USDT 本位线性永续的客户订单号、仓位约束、手续费和结算由
 
 ## 上币与下币
 
-[管理端](crates/admin/DESIGN.zh-CN.md)协调合约编号和交易时间。撮合执行交易窗口检查和到期撤单，柜台消费到最后一笔撤单回报后再清算剩余仓位。
+[管理端](crates/admin/DESIGN.zh-CN.md)协调合约编号和交易时间。撮合执行交易窗口检查和到期撤单，柜台消费到最后一笔撤单回报后再清算剩余仓位。资金费由撮合按合约发起，各片独立入账。管理端可[在线调整结算周期](crates/admin/DESIGN.zh-CN.md#在线调整资金费周期)。
 
 ## 订单簿
 
@@ -86,7 +86,7 @@ USDT 本位线性永续的客户订单号、仓位约束、手续费和结算由
 
 ## 回报与行情
 
-Leader 向同一 topic 的 0 分区至少一次投递[回报](./crates/matching/protocol/proto/events.proto)。`match_api::EventBatch::decode` 解码后按合约 `seq` 去重，跳号停消费并报警。单条消息最多 900,000 字节，每组最多 5 条在途。新会话首条单独确认，失败重建会话，从连续确认水位后补发。未确认积压达 1 GiB 拒新单和改单，仍可撤单，达 2 GiB 暂停应用日志。
+Leader 将同一份有序[回报](./crates/matching/protocol/proto/events.proto)至少一次写入 `kafka.topic` 和每个 `kafka.counter_topics` 的 0 分区。后者按柜台分片号配置，名称均须唯一。生产者等待所有副本的 Kafka 写入确认才推进公共投递水位。消费者各有独立位点，任何柜台的结算进度都不参与水位确认。部分写入失败会重发已到达的副本。`match_api::EventBatch::decode` 解码后按合约 `seq` 去重，跳号停消费并报警。单条消息最多 900,000 字节，每组最多 5 条在途。新会话首条单独确认，失败重建会话，从连续确认水位后补发。未确认积压达 1 GiB 拒新单和改单，仍可撤单，达 2 GiB 暂停应用日志。
 
 至少 3 副本，`min.insync.replicas=2`，禁止压实、落后副本选主和 Redpanda 写缓存。生产者强制幂等、`enable.gapless.guarantee=true` 和 `message.timeout.ms=0`。
 

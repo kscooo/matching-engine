@@ -141,7 +141,7 @@ impl MatchStateMachine {
         }
     }
 
-    pub(crate) async fn delist_on_time(self, raft: MatchRaft) {
+    pub(crate) async fn schedule_contracts(self, raft: MatchRaft) {
         loop {
             sleep(RETRY).await;
             if raft.as_leader().is_err() {
@@ -149,18 +149,24 @@ impl MatchStateMachine {
             }
             let timestamp_ns = unix_ns();
             let mut due = Vec::new();
-            for (&id, c) in &*self.contracts.read() {
-                if c.listed && c.window.end <= timestamp_ns && c.sm.group_id() == self.group_id() {
-                    due.push(id);
+            for (&contract_id, book) in &self.inner.lock().books {
+                let state = &book.state;
+                if !state.delisted && state.rules.window().end <= timestamp_ns {
+                    due.push(RaftPayload::Delist {
+                        contract_id,
+                        timestamp_ns,
+                        scheduled: true,
+                    });
+                } else if state.next_funding().is_some_and(|at| at <= timestamp_ns) {
+                    due.push(RaftPayload::Batch {
+                        contract_id,
+                        timestamp_ns,
+                        commands: Vec::new(),
+                    });
                 }
             }
-            for contract_id in due {
-                let delist = RaftPayload::Delist {
-                    contract_id,
-                    timestamp_ns,
-                    scheduled: true,
-                };
-                let _ = timeout(WRITE_TIMEOUT, raft.client_write(delist)).await;
+            for payload in due {
+                let _ = timeout(WRITE_TIMEOUT, raft.client_write(payload)).await;
             }
         }
     }
@@ -184,6 +190,8 @@ impl MatchStateMachine {
             delisted_at_ns: state.delisting.map(|d| d.0),
             delisted_seq: state.delisting.map(|d| d.1),
             timestamp_ns: state.timestamp_ns,
+            next_funding_ns: state.next_funding(),
+            pending_interval_secs: state.pending_interval_secs,
         })
     }
 
@@ -280,13 +288,14 @@ impl MatchStateMachine {
         log_index: u64,
         contract_id: ContractId,
         timestamp_ns: u64,
+        delist: bool,
         run: impl FnOnce(&mut OrderBook) -> Vec<Executed>,
     ) -> io::Result<(Vec<Executed>, Option<DownstreamBatch>)> {
         let start_ns = monotonic_ns();
         let book = inner.books.get_mut(&contract_id);
         let book = book.ok_or_else(|| invalid("unknown contract in the log"))?;
         let feeds = inner.feeds.entry(contract_id).or_default();
-        book.state.timestamp_ns = book.state.timestamp_ns.max(timestamp_ns);
+        book.state.advance_time(timestamp_ns, delist);
         book.state.updates = (!feeds.updates.is_empty()).then(Vec::new);
         let responses = run(book);
         let metrics = &self.observer.metrics;
@@ -380,7 +389,8 @@ impl MatchStateMachine {
                     };
                     commands.into_iter().map(run).collect()
                 };
-                (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
+                (responses, batch) =
+                    self.execute(inner, index, contract_id, timestamp_ns, false, run)?;
             }
             EntryPayload::Normal(RaftPayload::List {
                 contract_id,
@@ -388,10 +398,13 @@ impl MatchStateMachine {
                 expected_revision,
                 timestamp_ns,
             }) if rules.valid()
-                && inner
-                    .books
-                    .get(&contract_id)
-                    .map_or(expected_revision == 0, |b| !b.state.delisted) =>
+                && inner.books.get(&contract_id).map_or_else(
+                    || {
+                        expected_revision == 0
+                            && rules.funding.is_none_or(|s| s.first_ns > timestamp_ns)
+                    },
+                    |b| !b.state.delisted,
+                ) =>
             {
                 let book = inner.books.entry(contract_id);
                 let book = book.or_insert_with(|| OrderBook::new(contract_id, rules.clone()));
@@ -405,6 +418,25 @@ impl MatchStateMachine {
                 }
                 self.publish_contracts(inner);
             }
+            EntryPayload::Normal(RaftPayload::SetFundingInterval {
+                contract_id,
+                expected_revision,
+                after_ns,
+                interval_secs,
+                timestamp_ns,
+            }) => {
+                if let Some(book) = inner.books.get_mut(&contract_id)
+                    && book.state.set_funding_interval(
+                        expected_revision,
+                        after_ns,
+                        interval_secs,
+                        timestamp_ns,
+                        index,
+                    )
+                {
+                    responses.push(respond(book, index, Ok(0)));
+                }
+            }
             EntryPayload::Normal(RaftPayload::Delist {
                 contract_id,
                 timestamp_ns,
@@ -416,7 +448,8 @@ impl MatchStateMachine {
                     }
                     vec![respond(book, index, Ok(0))]
                 };
-                (responses, batch) = self.execute(inner, index, contract_id, timestamp_ns, run)?;
+                (responses, batch) =
+                    self.execute(inner, index, contract_id, timestamp_ns, !scheduled, run)?;
                 self.publish_contracts(inner);
             }
             EntryPayload::Blank | EntryPayload::Normal(RaftPayload::List { .. }) => {}

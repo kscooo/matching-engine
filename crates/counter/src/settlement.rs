@@ -119,13 +119,32 @@ impl Settlement {
         bail!("shard {id} unavailable, leave offset uncommitted")
     }
 
+    pub async fn deliver_to(&self, shard: Shard, body: Bytes) -> Result<()> {
+        ensure!(shard < self.shards, "unknown shard");
+        let events = match_api::EventBatch::decode(&body)?.events;
+        if self.needed(shard, &events).await? {
+            self.request(shard, Some(&body)).await?;
+        }
+        Ok(())
+    }
+
+    async fn needed(&self, id: Shard, events: &[MatchEvent]) -> Result<bool> {
+        let mut status: Status = self.request(id, None).await?.json().await?;
+        ensure!(status.shards == self.shards, "wrong topology");
+        advance(&mut status.reports, events)
+    }
+
     pub async fn deliver(&self, body: Bytes) -> Result<()> {
         let events = match_api::EventBatch::decode(&body)?.events;
+        ensure!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, match_core::EventKind::Funding { .. })),
+            "funding requires a dedicated counter topic and target shard"
+        );
         let mut needed = Vec::new();
         for id in 0..self.shards {
-            let mut status: Status = self.request(id, None).await?.json().await?;
-            ensure!(status.shards == self.shards, "wrong topology");
-            if advance(&mut status.reports, &events)? {
+            if self.needed(id, &events).await? {
                 needed.push(id);
             }
         }

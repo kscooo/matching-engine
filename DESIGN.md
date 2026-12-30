@@ -74,7 +74,7 @@ Client reference rules differ across [Hyperliquid](https://hyperliquid.gitbook.i
 
 ## Listing and delisting
 
-[Contract administration](crates/admin/DESIGN.md) coordinates contract IDs and schedules. Matching enforces the trading window and cancels resting orders at expiry. The counter waits for the final cancellation report before closing residual positions.
+[Contract administration](crates/admin/DESIGN.md) coordinates contract IDs and schedules. Matching enforces the trading window and cancels resting orders at expiry. The counter waits for the final cancellation report before closing residual positions. Matching initiates funding per contract. Shards post independently. Administrators can [change the interval online](crates/admin/DESIGN.md#online-interval-changes).
 
 ## Order book
 
@@ -86,7 +86,7 @@ Price levels use FIFO with O(1) cancellation. Prices use `i64`, quantities `u64`
 
 ## Delivery and market data
 
-Leaders deliver [events](./crates/matching/protocol/proto/events.proto) at least once to partition 0 of one topic. Use `match_api::EventBatch::decode`, deduplicate by contract and `seq`, stop and alert on gaps. Limit messages to 900,000 bytes and five in flight per group. Confirm the first alone. On failure restart the session from the contiguous confirmed watermark. At 1 GiB pending, reject new orders and amends but allow cancellation. At 2 GiB pause application.
+Leaders deliver identical ordered [events](./crates/matching/protocol/proto/events.proto) at least once to partition 0 of `kafka.topic` and each name in `kafka.counter_topics`, listed by shard number. Use distinct names. The relay watermark requires broker acknowledgements for every copy. It has no dependency on consumer offsets or account settlement. Partial publication can replay copies that already arrived. Use `match_api::EventBatch::decode`, deduplicate by contract and `seq`, stop and alert on gaps. Limit messages to 900,000 bytes and five in flight per group. Confirm the first alone. On failure restart the session from the contiguous confirmed watermark. At 1 GiB pending, reject new orders and amends but allow cancellation. At 2 GiB pause application.
 
 Use at least three replicas, `min.insync.replicas=2`, no compaction, unclean elections or Redpanda write caching. Producers enforce idempotence, `enable.gapless.guarantee=true` and `message.timeout.ms=0`.
 

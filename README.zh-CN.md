@@ -50,13 +50,13 @@ cargo build --locked --release --workspace --bins
 
 ### 交易系统服务
 
-准备 Kafka 或 Redpanda、etcd 和 PostgreSQL。`match-events` 使用单分区，`perp-prices` 的分区数与价格服务配置一致，`perp-adl` 每个用户分片对应一个分区。为[订单归档](./crates/history/DESIGN.zh-CN.md)单独建主题，每个柜台分片一个分区。按[撮合回报要求](./DESIGN.zh-CN.md#回报与行情)配置副本。
+准备 Kafka 或 Redpanda、etcd 和 PostgreSQL。`match-events` 和各片的 `counter-0`、`counter-1` 各用一个分区，`perp-prices` 的分区数与价格服务配置一致，`perp-adl` 每个用户分片对应一个分区。为[订单归档](./crates/history/DESIGN.zh-CN.md)单独建主题，每个柜台分片一个分区。按[撮合回报要求](./DESIGN.zh-CN.md#回报与行情)配置副本。
 
 下列命令分别启动 [K 线落库](./crates/market/kline/example.toml)、[行情](./crates/market/depth/example.toml)、两个[价格](./crates/market/price/example.toml)实例和[公有网关](./crates/push/public/example.toml)。各进程独立运行。两个价格实例共用同一份合约配置和计算参数。
 
-1. 启动带两个行情 Learner 的[撮合集群](#撮合集群)，按[上币流程](./crates/admin/DESIGN.zh-CN.md)调用 `ListContract` 发布合约计划。各服务使用一致的合约编号和交易时间。
+1. 启动带两个行情 Learner 的[撮合集群](#撮合集群)，按[上币流程](./crates/admin/DESIGN.zh-CN.md)调用 `ListContract` 发布合约计划。各服务使用一致的合约编号和交易时间。启用资金费时，撮合的 `rules.funding` 和柜台使用同一初始计划。后续[在线改周期](crates/admin/DESIGN.zh-CN.md#在线调整资金费周期)调用 `ContractAdmin.SetFundingInterval`，保留柜台配置。
 2. 将上面链接的四份 `example.toml` 分别复制为下列命令中的配置文件。替换数据库、行情源、集群和监听地址。第二个价格进程改用 8511，两者共享选举前缀和价格主题。
-3. 参照[柜台](crates/counter/DESIGN.md#deployment)、[风控和 ADL](crates/adl/DESIGN.md#deployment)及[私有网关](crates/push/private/DESIGN.md#configuration)准备 JSON。为三个投票节点和两个扫描副本配置相同的 risk 对象，按[资金费与下币清算](crates/counter/DESIGN.zh-CN.md#资金费与下币清算)配置 clearing 和首期时间，替换所有示例令牌。启动归档、柜台、结算、`adl-service` 与私有网关。首次建组只对一个投票节点使用一次 `--bootstrap`。确认行情已同步、两路以上报价有效再开放交易。
+3. 参照[柜台](crates/counter/DESIGN.md#deployment)、[风控和 ADL](crates/adl/DESIGN.md#deployment)及[私有网关](crates/push/private/DESIGN.md#configuration)准备 JSON。为三个投票节点和两个扫描副本配置相同的 risk 对象，按[资金费与下币清算](crates/counter/DESIGN.zh-CN.md#资金费与下币清算)配置 clearing 和首期时间，替换所有示例令牌。启动归档、柜台、每片一个 `counter-settle`、`adl-service` 与私有网关。首次建组只对一个投票节点使用一次 `--bootstrap`。确认行情已同步、两路以上报价有效再开放交易。
 
 ```sh
 target/release/bar-writer writer.toml

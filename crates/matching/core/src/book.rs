@@ -112,6 +112,8 @@ pub struct BookState {
     recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     #[serde(default)]
     pub delisting: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_interval_secs: Option<u32>,
     #[serde(skip)]
     pub events: Vec<MatchEvent>,
     #[serde(skip)]
@@ -122,6 +124,14 @@ impl BookState {
     pub fn valid(&self) -> bool {
         self.rules.valid()
             && self.next_seq.min(self.next_update_seq) > 0
+            && self.pending_interval_secs.is_none_or(|secs| {
+                self.rules
+                    .funding
+                    .zip(self.next_funding())
+                    .is_some_and(|(s, at)| {
+                        secs != s.interval_secs && s.following(at, secs).is_some()
+                    })
+            })
             && self.delisting.is_none_or(|(at, seq)| {
                 self.delisted && at <= self.timestamp_ns && seq < self.next_seq
             })
@@ -133,17 +143,80 @@ impl BookState {
         let same_rules = ContractRules {
             open_at_ns: old.start,
             close_at_ns: self.rules.close_at_ns,
+            funding: self.rules.funding,
             ..rules.clone()
         } == self.rules;
+        let enable =
+            self.rules.funding.is_none() && rules.funding.is_some_and(|s| s.first_ns > now);
         let allowed = same_rules
-            && old != new
+            && (enable || old != new && rules.funding == self.rules.funding)
             && expected == self.revision
             && now < old.end
             && (now < old.start || new.start == old.start);
         if allowed {
             self.rules = rules.clone();
+            if self.next_funding().is_none() {
+                self.pending_interval_secs = None;
+            }
         }
         allowed
+    }
+
+    pub fn next_funding(&self) -> Option<u64> {
+        let at = self.rules.funding?.next(self.timestamp_ns)?;
+        (!self.delisted && at < self.rules.window().end).then_some(at)
+    }
+
+    pub fn set_funding_interval(
+        &mut self,
+        expected: u64,
+        after: u64,
+        secs: u32,
+        now: u64,
+        index: u64,
+    ) -> bool {
+        let Some(s) = self.rules.funding else {
+            return false;
+        };
+        if expected == 0
+            || after <= now
+            || self.next_funding() != Some(after)
+            || s.following(after, secs).is_none()
+        {
+            return false;
+        }
+        let pending = (secs != s.interval_secs).then_some(secs);
+        if self.pending_interval_secs == pending {
+            return true;
+        }
+        if self.revision != expected {
+            return false;
+        }
+        self.pending_interval_secs = pending;
+        self.revision = index;
+        true
+    }
+
+    pub fn advance_time(&mut self, timestamp_ns: u64, delist: bool) {
+        let end = self.timestamp_ns.max(timestamp_ns);
+        while let Some(at) = self.next_funding() {
+            if at > end || delist && at == end {
+                break;
+            }
+            let s = self.rules.funding.unwrap();
+            let next_interval_secs = self.pending_interval_secs.take();
+            self.timestamp_ns = at;
+            self.emit(EventKind::Funding {
+                interval_secs: s.interval_secs,
+                interest_ppm: s.interest_ppm,
+                cap_ppm: s.cap_ppm,
+                next_interval_secs,
+            });
+            if let Some(secs) = next_interval_secs {
+                self.rules.funding = Some(s.following(at, secs).unwrap());
+            }
+        }
+        self.timestamp_ns = end;
     }
 
     fn emit(&mut self, kind: EventKind) {
@@ -227,6 +300,7 @@ impl OrderBook {
                 revision: 0,
                 delisted: false,
                 delisting: None,
+                pending_interval_secs: None,
                 next_seq: 1,
                 next_update_seq: 1,
                 timestamp_ns: 0,
@@ -286,6 +360,7 @@ impl OrderBook {
             return;
         }
         self.state.delisted = true;
+        self.state.pending_interval_secs = None;
         for side in [Side::Bid, Side::Ask] {
             while let Some(price) = self.best(side) {
                 let mut level = self.levels[side as usize][&price];

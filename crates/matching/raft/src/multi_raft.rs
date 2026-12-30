@@ -335,7 +335,7 @@ impl MultiRaftNode {
         }
         raft.run();
         if role == NodeRole::Voter {
-            tasks.push(tokio::spawn(sm.clone().delist_on_time(raft.clone())));
+            tasks.push(tokio::spawn(sm.clone().schedule_contracts(raft.clone())));
         }
         if let Some(s3) = opts.s3_snapshots {
             let sm = sm.clone();

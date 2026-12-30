@@ -345,7 +345,12 @@ impl Draft<'_> {
             reduce_only: true,
         };
         self.changes.values.prices.insert(id, terms.price);
-        let order = self.build_order(user_id, order_id, None, action, terms)?;
+        let mut order = self.build_order(user_id, order_id, None, action, terms)?;
+        if user_id < SYSTEM && !a.locked(id) {
+            let hold = order.reserve(a, limit, qty)?;
+            a.set_hold(&mut order, hold)?;
+            a.validate(&order)?;
+        }
         a.orders.insert(order_id, order);
         Ok(order_id)
     }
@@ -690,8 +695,7 @@ impl Draft<'_> {
         }
         let cfg = self.policy.unwrap();
         ensure!(
-            t.funded_at_ns == self.progress(t.contract_id).last.map(|s| s.cut.time_ns)
-                && t.target == self.shard
+            t.target == self.shard
                 && self.owns(t.user_id, t.target)
                 && t.params == cfg.version
                 && cfg.rules.contains_key(&t.contract_id)
@@ -708,7 +712,10 @@ impl Draft<'_> {
         let mut a = self.user(t.user_id);
         let mut actual = 0;
         let mut pnl = 0;
-        if let Some(p) = a.positions.get(&t.contract_id)
+        let progress = self.progress(t.contract_id);
+        if t.funded_at_ns == progress.last.map(|s| s.cut.time_ns)
+            && !self.due(t.contract_id)
+            && let Some(p) = a.positions.get(&t.contract_id)
             && !a.locked(t.contract_id)
             && p.lots.signum() == -t.lots.signum()
         {

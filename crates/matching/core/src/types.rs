@@ -70,6 +70,47 @@ pub enum RejectReason {
     ContractNotOpen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingSchedule {
+    pub first_ns: u64,
+    pub interval_secs: u32,
+    pub interest_ppm: i32,
+    pub cap_ppm: i32,
+}
+
+impl FundingSchedule {
+    pub const INTERVAL_SECS: RangeInclusive<u32> = 1..=86_400;
+
+    pub fn valid(self) -> bool {
+        Self::INTERVAL_SECS.contains(&self.interval_secs)
+            && self.first_ns >= self.interval_ns()
+            && (1..=100_000).contains(&self.cap_ppm)
+            && self.interest_ppm.unsigned_abs() <= self.cap_ppm as u32
+    }
+
+    pub fn interval_ns(self) -> u64 {
+        u64::from(self.interval_secs) * 1_000_000_000
+    }
+
+    pub fn following(self, at: u64, interval_secs: u32) -> Option<Self> {
+        let mut next = Self {
+            interval_secs,
+            ..self
+        };
+        next.first_ns = at.checked_add(next.interval_ns())?;
+        (next.valid() && next.first_ns < u64::MAX).then_some(next)
+    }
+
+    pub fn next(self, after: u64) -> Option<u64> {
+        if after < self.first_ns {
+            return Some(self.first_ns);
+        }
+        let step = self.interval_ns();
+        after.checked_add(step - (after - self.first_ns) % step)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractRules {
     pub tick_size: Price,
@@ -85,6 +126,8 @@ pub struct ContractRules {
     pub max_open_orders_by_user: BTreeMap<UserId, u32>,
     pub open_at_ns: u64,
     pub close_at_ns: Option<u64>,
+    #[serde(default)]
+    pub funding: Option<FundingSchedule>,
 }
 
 impl Default for ContractRules {
@@ -102,6 +145,7 @@ impl Default for ContractRules {
             max_open_orders_by_user: BTreeMap::new(),
             open_at_ns: 0,
             close_at_ns: None,
+            funding: None,
         }
     }
 }
@@ -118,6 +162,9 @@ impl ContractRules {
             && self.max_open_orders_per_user > 0
             && self.max_open_orders_by_user.values().all(|&max| max > 0)
             && !self.window().is_empty()
+            && self
+                .funding
+                .is_none_or(|s| s.valid() && s.first_ns >= self.open_at_ns)
     }
 
     pub fn window(&self) -> Range<u64> {
@@ -194,6 +241,13 @@ pub struct MatchEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
+    Funding {
+        interval_secs: u32,
+        interest_ppm: i32,
+        cap_ppm: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_interval_secs: Option<u32>,
+    },
     OrderAccepted {
         order_id: OrderId,
         user_id: UserId,

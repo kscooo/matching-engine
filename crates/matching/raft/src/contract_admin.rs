@@ -3,8 +3,10 @@ use std::time::Duration;
 use match_api::Wire;
 use match_api::proto::contract_admin_client::ContractAdminClient;
 use match_api::proto::contract_admin_server::ContractAdmin;
-use match_api::proto::{ContractInfo, ContractReply, ContractRequest, ListContractRequest};
-use match_core::{ContractId, ContractRules};
+use match_api::proto::{
+    ContractInfo, ContractReply, ContractRequest, ListContractRequest, SetFundingIntervalRequest,
+};
+use match_core::{ContractId, ContractRules, FundingSchedule};
 use openraft::ReadPolicy;
 use openraft::errors::{ClientWriteError, RaftError};
 use tokio::time::timeout;
@@ -68,6 +70,7 @@ async fn write(
         let reason = e.to_string();
         Status::unknown(format!("the outcome is unknown, send it again: {reason}"))
     };
+    let interval = matches!(payload, RaftPayload::SetFundingInterval { .. });
     let written = timeout(TIMEOUT, raft.client_write(payload)).await;
     let written = written.map_err(|e| unknown(&e))?.map_err(|e| match e {
         RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
@@ -77,7 +80,13 @@ async fn write(
     })?;
     let applied = written.response().first();
     let applied = applied.ok_or_else(|| {
-        Status::already_exists("the contract is delisted, or listed with another plan")
+        if interval {
+            Status::failed_precondition(
+                "funding schedule, revision or next settlement time does not match",
+            )
+        } else {
+            Status::already_exists("the contract is delisted, or listed with another plan")
+        }
     })?;
     Ok(Response::new(ContractReply {
         group_id,
@@ -108,6 +117,43 @@ impl ContractAdmin for ContractAdminService {
             timestamp_ns,
         };
         write(raft, group_id, list).await
+    }
+
+    async fn set_funding_interval(
+        &self,
+        request: Request<SetFundingIntervalRequest>,
+    ) -> Result<Response<ContractReply>, Status> {
+        let request = request.into_inner();
+        let contract_id = request.contract_id;
+        let (group_id, raft) = match self.leader(contract_id)? {
+            Leader::Here(group_id, raft) => (group_id, raft),
+            Leader::There(mut client) => return client.set_funding_interval(request).await,
+        };
+        let SetFundingIntervalRequest {
+            expected_revision,
+            after_ns,
+            interval_secs,
+            ..
+        } = request;
+        if expected_revision == 0
+            || after_ns == 0
+            || !FundingSchedule::INTERVAL_SECS.contains(&interval_secs)
+        {
+            return Err(Status::invalid_argument("invalid funding interval request"));
+        }
+        self.contract(&raft, contract_id).await?;
+        write(
+            raft,
+            group_id,
+            RaftPayload::SetFundingInterval {
+                contract_id,
+                expected_revision,
+                after_ns,
+                interval_secs,
+                timestamp_ns: unix_ns(),
+            },
+        )
+        .await
     }
 
     async fn delist_contract(

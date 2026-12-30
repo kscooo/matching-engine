@@ -188,7 +188,7 @@ async fn publish(group: &Group, config: &Config, producer: &FutureProducer) -> R
     group.barrier().await?;
     let mut sent = 0;
     let mut confirmed = 0;
-    let mut retry = Instant::now() + Duration::from_secs(5);
+    let mut retry = None;
     while group
         .raft
         .as_leader()
@@ -200,12 +200,15 @@ async fn publish(group: &Group, config: &Config, producer: &FutureProducer) -> R
             if confirmed != state.archived {
                 confirmed = state.archived;
                 sent = sent.max(confirmed);
-                retry = Instant::now() + Duration::from_secs(5);
+                retry = None;
             }
             let end = state.pushed.min(confirmed + 1024);
-            if sent == end && Instant::now() >= retry {
-                sent = confirmed;
-                retry = Instant::now() + Duration::from_secs(5);
+            if sent > confirmed && sent == end {
+                let now = Instant::now();
+                if now >= *retry.get_or_insert_with(|| now + Duration::from_secs(5)) {
+                    sent = confirmed;
+                    retry = None;
+                }
             }
             if sent < end {
                 Some(

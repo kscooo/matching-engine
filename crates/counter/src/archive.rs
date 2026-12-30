@@ -32,7 +32,7 @@ impl Kafka {
             .set("enable.idempotence", "true")
             .set("acks", "all")
             .set("linger.ms", "0")
-            .set("message.timeout.ms", "5000")
+            .set("message.timeout.ms", "0")
             .create()?)
     }
 }

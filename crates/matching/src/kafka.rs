@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +33,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Kafka {
     pub client: BTreeMap<String, String>,
     pub topic: String,
+    #[serde(default)]
+    pub counter_topics: Vec<String>,
     #[serde(default = "enabled")]
     pub check_topic: bool,
 }
@@ -43,7 +45,7 @@ fn enabled() -> bool {
 
 pub struct KafkaDownstream {
     client: ClientConfig,
-    topic: String,
+    topics: Vec<String>,
 }
 
 impl KafkaDownstream {
@@ -61,25 +63,34 @@ impl KafkaDownstream {
             client.set(key, value);
         }
         client.create_native_config()?;
-        let topic = settings.topic;
-        let kafka = Self { client, topic };
+        let topics: Vec<_> = std::iter::once(settings.topic)
+            .chain(settings.counter_topics)
+            .collect();
+        ensure!(
+            topics.iter().all(|name| !name.trim().is_empty())
+                && topics.iter().collect::<BTreeSet<_>>().len() == topics.len(),
+            "empty or duplicate downstream topic"
+        );
+        let kafka = Self { client, topics };
         if settings.check_topic {
-            kafka.check_topic(max_record_bytes).await?;
+            for topic in &kafka.topics {
+                kafka.check_topic(topic, max_record_bytes).await?;
+            }
         }
         Ok(Arc::new(kafka))
     }
 
-    async fn check_topic(&self, max_record_bytes: usize) -> Result<()> {
+    async fn check_topic(&self, name: &str, max_record_bytes: usize) -> Result<()> {
         let admin: AdminClient<DefaultClientContext> = self.client.create()?;
         let options = AdminOptions::new().request_timeout(Some(CHECK_TIMEOUT));
-        let resource = ResourceSpecifier::Topic(&self.topic);
+        let resource = ResourceSpecifier::Topic(name);
         let described = admin.describe_configs([&resource], &options).await?;
         let settings = described.into_iter().next();
         let settings = settings.context("no topic settings")??;
         let setting = |name| settings.get(name).and_then(|entry| entry.value.as_deref());
         let number = |name| setting(name).and_then(|value| value.parse::<usize>().ok());
 
-        let topic = self.topic.clone();
+        let topic = name.to_owned();
         let fetch = move || admin.inner().fetch_metadata(Some(&topic), CHECK_TIMEOUT);
         let metadata = tokio::task::spawn_blocking(fetch).await??;
         let partitions = metadata.topics()[0].partitions().iter();
@@ -120,7 +131,7 @@ impl KafkaDownstream {
         ];
         let problems = checks.iter().filter(|(found, _)| *found);
         let problems: Vec<_> = problems.map(|&(_, problem)| problem).collect();
-        let (topic, found) = (&self.topic, problems.join("; "));
+        let (topic, found) = (name, problems.join("; "));
         ensure!(problems.is_empty(), "topic {topic} is not safe: {found}");
         Ok(())
     }
@@ -139,12 +150,17 @@ impl DownstreamSink for KafkaDownstream {
     fn open(self: Arc<Self>) -> Result<Session> {
         let producer = Producer(Some(self.client.create()?));
         Ok(Box::new(move |payload: Bytes| {
-            let record = FutureRecord::<(), [u8]>::to(&self.topic);
-            let record = record.partition(PARTITION).payload(&payload);
             let producer = producer.0.as_ref().expect("producer lives until drop");
-            let delivery = producer.send_result(record).map_err(|(error, _)| error)?;
+            let mut pending = Vec::with_capacity(self.topics.len());
+            for topic in &self.topics {
+                let record = FutureRecord::<(), [u8]>::to(topic);
+                let record = record.partition(PARTITION).payload(&payload);
+                pending.push(producer.send_result(record).map_err(|(error, _)| error)?);
+            }
             let delivery: DeliveryFuture = Box::pin(async move {
-                delivery.await?.map_err(|(error, _)| error)?;
+                for result in pending {
+                    result.await?.map_err(|(error, _)| error)?;
+                }
                 Ok(())
             });
             Ok(delivery)

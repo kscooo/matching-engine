@@ -1,7 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use match_api::proto::{ContractRequest, contract_admin_client::ContractAdminClient};
 use price_api::{Price, PriceStatus, now_ns};
 use prost::Message as _;
 use rdkafka::{
@@ -10,7 +9,6 @@ use rdkafka::{
     message::Headers,
 };
 use serde::Deserialize;
-use tonic::transport::Channel;
 
 use crate::consensus::Group;
 use crate::ledger::{
@@ -40,22 +38,18 @@ impl Config {
         );
         for (id, s) in &self.funding {
             ensure!(
-                c.contracts.contains_key(id)
-                    && (1..=86400).contains(&s.interval_secs)
-                    && s.first_ns >= u64::from(s.interval_secs) * SECOND
-                    && (1..=100_000).contains(&s.cap_ppm)
-                    && s.interest_ppm.unsigned_abs() <= s.cap_ppm as u32,
+                c.contracts.contains_key(id) && s.valid(),
                 "invalid funding schedule"
             );
         }
         Ok(())
     }
 
-    fn fixing(&self, id: u32, cut: Cut, ttl: u64) -> Result<Statement> {
+    fn fixing(&self, id: u32, cut: Cut, ttl: u64, interval_secs: Option<u32>) -> Result<Statement> {
         let secs = if cut.delist {
             self.delist_window_secs
         } else {
-            self.funding[&id].interval_secs
+            interval_secs.unwrap_or(self.funding[&id].interval_secs)
         };
         let start = cut.time_ns.saturating_sub(u64::from(secs) * SECOND);
         let c: BaseConsumer = ClientConfig::new()
@@ -189,8 +183,8 @@ fn progress(g: &Group, id: u32) -> Progress {
 
 pub(super) fn can_resume(g: &Group, id: u32, time: u64) -> bool {
     let p = progress(g, id);
-    if let Some(cut) = p.pending {
-        return cut.time_ns != time;
+    if p.pending.is_some() {
+        return false;
     }
     let markets = g.markets.read();
     let Some(m) = markets.get(&id) else {
@@ -200,124 +194,73 @@ pub(super) fn can_resume(g: &Group, id: u32, time: u64) -> bool {
         || m.listing.is_some_and(|l| l.confirms(time, now_ns(), g.ttl))
 }
 
-fn prepared(groups: &[Arc<Group>], id: u32, cut: Cut) -> bool {
-    let mut lots = 0i128;
-    for g in groups {
-        let inner = g.sm.inner.read();
-        let state = &inner.state;
-        if state.clearing.get(&id).and_then(|p| p.pending) != Some(cut)
-            || inner.batches.iter().any(|k| {
-                let b = &state.risk.batches[k];
-                b.contract_id == id && matches!(b.phase, Phase::InFlight(_))
-            })
-        {
-            return false;
-        }
-        lots += state
-            .users
-            .values()
-            .filter_map(|a| a.positions.get(&id))
-            .map(|p| i128::from(p.lots))
-            .sum::<i128>();
-    }
-    if lots != 0 {
-        tracing::warn!(id,%lots,"waiting for balanced positions");
-    }
-    lots == 0
-}
-
-async fn step(
-    cfg: &Arc<Config>,
-    groups: &[Arc<Group>],
-    g: &Group,
-    id: u32,
-    admin: &Channel,
-) -> Result<()> {
+async fn step(cfg: &Arc<Config>, g: &Group, id: u32) -> Result<()> {
     let current = progress(g, id);
     let Some(cut) = current.pending else {
         let seq = g.sm.inner.read().state.seq(id);
-        let needs_fence = {
+        {
             let markets = g.markets.read();
             let Some(m) = markets.get(&id) else {
                 return Ok(());
             };
-            let Some((at, delist)) = current.next(m) else {
+            let Some((at, true)) = current.next(m) else {
                 return Ok(());
             };
-            let Some(l) = m.listing else { return Ok(()) };
-            if l.checked_ns < at
-                || now_ns().saturating_sub(l.checked_ns) >= g.ttl
-                || l.delisted && l.delisting.is_none()
-            {
+            if !m.listing.is_some_and(|l| {
+                l.confirms(at, now_ns(), g.ttl)
+                    && l.delisting
+                        .is_some_and(|(time, end)| time == at && seq >= end)
+            }) {
                 return Ok(());
             }
-            if delist {
-                if !l
-                    .delisting
-                    .is_some_and(|(time, end)| time == at && seq >= end)
-                {
-                    return Ok(());
-                }
-            } else if seq != l.last_seq {
-                return Ok(());
-            }
-            l.timestamp_ns < at
-        };
-        if needs_fence {
-            if g.shard == 0 {
-                let mut client = ContractAdminClient::new(admin.clone());
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    client.fence_contract(ContractRequest { contract_id: id }),
-                )
-                .await??;
-            }
-            return Ok(());
         }
         g.submit(Input::Seal(id))
             .await?
             .map_err(anyhow::Error::msg)?;
         return Ok(());
     };
-    let (statement, carry) = if g.shard == 0 {
-        if !prepared(groups, id, cut) {
+    {
+        let inner = g.sm.inner.read();
+        if inner.batches.iter().any(|k| {
+            let b = &inner.state.risk.batches[k];
+            b.contract_id == id && matches!(b.phase, Phase::InFlight(_))
+        }) {
             return Ok(());
         }
-        let cfg = cfg.clone();
-        let ttl = g.ttl;
-        (
-            tokio::task::spawn_blocking(move || cfg.fixing(id, cut, ttl)).await??,
-            0,
-        )
-    } else {
-        let previous = progress(&groups[usize::from(g.shard) - 1], id);
-        let Some(s) = previous.last.filter(|s| s.cut == cut) else {
-            return Ok(());
-        };
-        (s, previous.remainder)
-    };
-    g.submit(Input::Clear(id, statement, carry))
+    }
+    let cfg = cfg.clone();
+    let ttl = g.ttl;
+    let statement =
+        tokio::task::spawn_blocking(move || cfg.fixing(id, cut, ttl, current.interval_secs))
+            .await??;
+    g.submit(Input::Clear(id, statement))
         .await?
         .map_err(anyhow::Error::msg)?;
+    let settled = progress(g, id);
+    if !cut.delist
+        && let Some(fees) = settled.funding
+    {
+        tracing::info!(
+            id, shard=g.shard, time_ns=cut.time_ns, seq=cut.seq, price=statement.price,
+            rate_ppm=statement.rate_ppm, epoch=statement.epoch, price_seq=statement.price_seq,
+            lots=%fees.lots, amount=%fees.amount, opening_remainder=fees.opening_remainder,
+            remainder=settled.remainder, "funding settled"
+        );
+    }
     Ok(())
 }
 
-pub fn start(cfg: Config, groups: Vec<Arc<Group>>, admin: Vec<Channel>) {
-    let admin = Arc::new(admin);
-    let ids: Vec<_> = groups[0].markets.read().keys().copied().collect();
+pub fn start(cfg: Config, groups: Vec<Arc<Group>>) {
     let cfg = Arc::new(cfg);
-    let groups = Arc::new(groups);
-    for id in ids {
-        for g in groups.iter() {
-            let g = g.clone();
+    for group in groups {
+        for &id in group.markets.read().keys() {
+            let g = group.clone();
             let cfg = cfg.clone();
-            let groups = groups.clone();
-            let admin = admin.clone();
             tokio::spawn(async move {
-                for target in admin.iter().cycle() {
+                loop {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     if g.raft.as_leader().is_ok()
-                        && let Err(e) = step(&cfg, &groups, &g, id, target).await
+                        && let Err(e) = step(&cfg, &g, id).await
                     {
                         tracing::warn!(id,shard=g.shard,%e,"settlement pending");
                         tokio::time::sleep(Duration::from_secs(1)).await;

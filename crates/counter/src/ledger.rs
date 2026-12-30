@@ -338,6 +338,7 @@ pub struct Draft<'a> {
 
     pub term: u64,
     pub base: &'a State,
+    pub active_batches: &'a std::collections::BTreeSet<u64>,
     pub changes: Changes,
     pub markets: &'a Markets,
     pub shard: Shard,
@@ -351,7 +352,7 @@ pub struct Draft<'a> {
 pub enum Input {
     Risk(risk::Command),
     Seal(u32),
-    Clear(u32, clearing::Statement, i64),
+    Clear(u32, clearing::Statement),
     Review(control::Review),
     Client(Request),
     Reports(Vec<MatchEvent>),
@@ -389,18 +390,62 @@ fn fee(n: i64, maker: bool, rates: Option<(u32, u32)>) -> i64 {
     charge(n, if maker { m } else { t })
 }
 
+impl Position {
+    fn exit_gap(&self, price: i64, qty: u64, rates: Option<(u32, u32)>) -> Result<i64> {
+        let n = i128::from(self.lots.abs());
+        ensure!(n > 0, "no position");
+        let sign = i128::from(self.lots.signum());
+        let lot = notional(price, 1)?;
+        let proceeds = i128::from(self.margin).div_euclid(n)
+            + (-sign * i128::from(self.cost)).div_euclid(n)
+            + sign * i128::from(lot)
+            - i128::from(fee(lot, false, rates));
+        Ok(i64::try_from((-proceeds).max(0) * i128::from(qty))?)
+    }
+}
+
 impl Order {
-    fn reserve(&self, price: i64, qty: u64) -> Result<i64> {
+    fn entry(&self) -> Result<Position> {
+        let other = self.amendment().map_or(self.price, |(price, _)| price);
+        let (lots, price) = match self.side {
+            Side::Bid => (1, self.price.max(other)),
+            Side::Ask => (-1, self.price.min(other)),
+        };
+        let cost = notional(price, 1)?;
+        Ok(Position {
+            lots,
+            cost,
+            margin: initial(cost),
+        })
+    }
+
+    fn check_exit(&self, p: &Position) -> Result<()> {
+        for (price, qty) in std::iter::once((self.price, self.qty)).chain(self.amendment()) {
+            let gap = p.exit_gap(price, qty.saturating_sub(self.filled), self.terms.rates)?;
+            ensure!(gap <= self.frozen, "unprotected close");
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, a: &Account, price: i64, qty: u64) -> Result<i64> {
         let cap = if self.side == Side::Bid {
             price
         } else {
             self.terms.listing.ceiling
         };
         let lot = notional(cap, 1)?;
-        Ok(
-            (fee(lot, false, self.terms.rates) + if self.reduce_only { 0 } else { initial(lot) })
-                * qty.saturating_sub(self.filled) as i64,
-        )
+        let remaining = qty.saturating_sub(self.filled);
+        let fees = fee(lot, false, self.terms.rates);
+        if !self.reduce_only {
+            return Ok((fees + initial(lot)) * remaining as i64);
+        }
+        if a.scope(self.contract_id) != 0 {
+            return Ok(0);
+        }
+        let p = a.positions.get(&self.contract_id).context("reduce only")?;
+        let gap = p.exit_gap(price, remaining, self.terms.rates)?;
+        let cash = add(a.available, self.frozen)?.max(0);
+        Ok(gap.max((fees * remaining as i64).min(cash)))
     }
 
     fn amendment(&self) -> Option<(i64, u64)> {
@@ -416,19 +461,38 @@ impl Order {
             - self.filled
     }
 
-    fn required(&self) -> Result<i64> {
-        if self.forced {
+    fn required(&self, a: &Account) -> Result<i64> {
+        if self.forced && self.frozen == 0 {
             return Ok(0);
         }
-        let old = self.reserve(self.price, self.qty)?;
+        let old = self.reserve(a, self.price, self.qty)?;
         match self.amendment() {
-            Some((price, qty)) => Ok(old.max(self.reserve(price, qty)?)),
+            Some((price, qty)) => Ok(old.max(self.reserve(a, price, qty)?)),
             None => Ok(old),
         }
     }
 }
 
 impl Account {
+    fn cross_flat(&self) -> bool {
+        !self
+            .positions
+            .iter()
+            .any(|(&id, p)| p.lots != 0 && self.scope(id) == 0)
+            && !self.orders.values().any(|o| self.scope(o.contract_id) == 0)
+    }
+
+    fn cover(&mut self, floor: i64) -> Result<Option<i64>> {
+        if self.available >= floor {
+            return Ok(None);
+        }
+        let gap = floor
+            .checked_sub(self.available)
+            .context("insurance gap overflow")?;
+        self.available = floor;
+        Ok(Some(gap))
+    }
+
     fn set_hold(&mut self, order: &mut Order, hold: i64) -> Result<()> {
         let delta = hold - order.frozen;
         self.available = add(self.available, -delta)?;
@@ -438,15 +502,18 @@ impl Account {
     }
 
     fn validate(&self, order: &Order) -> Result<()> {
-        let position = self.positions.get(&order.contract_id).map_or(0, |p| p.lots);
+        let id = order.contract_id;
+        let position = self.positions.get(&id).map_or(0, |p| p.lots);
         let mut size = order.exposure();
-        for other in self
-            .orders
-            .values()
-            .filter(|o| o.contract_id == order.contract_id && o.reduce_only == order.reduce_only)
-        {
-            ensure!(other.side == order.side, "opposite open order");
-            size += other.exposure();
+        for other in self.orders.values().filter(|o| o.contract_id == id) {
+            if other.reduce_only == order.reduce_only {
+                ensure!(other.side == order.side, "opposite open order");
+                size += other.exposure();
+            } else if order.reduce_only {
+                order.check_exit(&other.entry()?)?;
+            } else {
+                other.check_exit(&order.entry()?)?;
+            }
         }
         let same = (position > 0) == (order.side == Side::Bid);
         if order.reduce_only {
@@ -458,7 +525,13 @@ impl Account {
             ensure!(position == 0 || same, "close with reduce_only first");
             ensure!(size + position.unsigned_abs() <= MAX_LOTS, "position limit");
         }
-        ensure!(self.available >= 0, "insufficient funds");
+        ensure!(
+            self.available >= 0 || order.reduce_only && order.frozen == 0,
+            "insufficient funds"
+        );
+        if order.reduce_only {
+            order.check_exit(&self.positions[&id])?;
+        }
         Ok(())
     }
 
@@ -492,7 +565,7 @@ impl Account {
             "price outside protection"
         );
         let gross = notional(fill.price, fill.qty)?;
-        let keep = order.forced && self.scope(order.contract_id) != 0;
+        let isolated_close = order.reduce_only && self.scope(order.contract_id) != 0;
         let before = self.available;
         let sign = if order.side == Side::Bid { 1 } else { -1 };
         if order.reduce_only {
@@ -514,7 +587,8 @@ impl Account {
         fill.fee = fee(gross, fill.maker, order.terms.rates);
         self.available = add(self.available, -fill.fee)?;
         self.fees = add(self.fees, fill.fee)?;
-        if keep
+        if isolated_close
+            && (order.forced || self.available < before)
             && let Some(p) = self.positions.get_mut(&order.contract_id)
             && p.lots != 0
         {
@@ -842,6 +916,15 @@ impl Draft<'_> {
                 let cfg = self.policy.context("risk disabled")?;
                 ensure!(!self.due(contract_id), "settlement in progress");
                 account.margin(contract_id, delta)?;
+                if delta < 0 {
+                    for o in account
+                        .orders
+                        .values()
+                        .filter(|o| o.contract_id == contract_id && o.reduce_only)
+                    {
+                        o.check_exit(&account.positions[&contract_id])?;
+                    }
+                }
                 let source = if delta < 0 { contract_id } else { 0 };
                 if let Some(v) = account
                     .views(user_id)
@@ -875,6 +958,12 @@ impl Draft<'_> {
                     "invalid condition"
                 );
                 let t = self.terms(c.contract_id, c.limit, c.qty)?;
+                if account.scope(c.contract_id) != 0 {
+                    ensure!(
+                        account.positions[&c.contract_id].exit_gap(c.limit, c.qty, t.rates)? == 0,
+                        "unprotected close"
+                    );
+                }
                 self.changes.values.prices.insert(c.contract_id, t.price);
                 account.risk.conditions.insert(client_id, c);
                 None
@@ -1020,6 +1109,12 @@ impl Draft<'_> {
                 return self.resolve(key, receipt, Delivery::Held(DELISTED_BEFORE_SEND));
             }
             if !delisted {
+                if order.reduce_only
+                    && !receipt.uncertain
+                    && order.check_exit(&account.positions[&id]).is_err()
+                {
+                    return self.resolve(key, receipt, Delivery::Held(FROZEN_BEFORE_SEND));
+                }
                 let (price, qty) = order.amendment().unwrap_or((order.price, order.qty));
                 let terms = self.terms(id, price, qty)?;
                 self.record_marks(&account, order, terms.price, receipt.uncertain)?;
@@ -1083,7 +1178,33 @@ impl Draft<'_> {
         event: Option<MatchEvent>,
         end: Option<End>,
     ) -> Result<()> {
-        let hold = if end.is_none() { order.required()? } else { 0 };
+        let id = order.contract_id;
+        let mut insurance = None;
+        let ordinary = user < control::SYSTEM && self.policy.is_some();
+        if ordinary
+            && order.reduce_only
+            && account.scope(id) != 0
+            && event.is_some_and(|e| matches!(e.kind, TradeExecuted { .. }))
+            && account.positions[&id].lots == 0
+        {
+            let before = self
+                .latest(|s| s.users.get(&user))
+                .context("missing account")?
+                .available;
+            insurance = account.cover(before)?;
+        }
+        let hold = if end.is_some() {
+            0
+        } else {
+            let need = order.required(&account)?;
+            if order.reduce_only
+                && (event.is_some() || order.pending.as_ref().is_none_or(Pending::cancel))
+            {
+                need.min(order.frozen)
+            } else {
+                need
+            }
+        };
         account.set_hold(&mut order, hold)?;
         if let Some(reason) = end.clone() {
             self.terminal(user, &mut order, event.map(|e| e.seq), reason);
@@ -1111,7 +1232,19 @@ impl Draft<'_> {
                 end.is_some(),
             )?;
         }
-        self.publish(user, account, Some(&order), event, end);
+        if ordinary
+            && account.available < 0
+            && account.scope(id) == 0
+            && end.is_some()
+            && account.cross_flat()
+        {
+            insurance = account.cover(0)?;
+        }
+        if let Some(gap) = insurance {
+            self.settle_fund(self.fund()?, -gap)?;
+        }
+        self.publish(user, account, Some(&order), event, end)
+            .insurance = insurance;
         Ok(())
     }
 
@@ -1122,8 +1255,8 @@ impl Draft<'_> {
                 self.review(r)
             }
             Input::Risk(c) => self.risk(c),
-            Input::Seal(id) => self.seal(id, None),
-            Input::Clear(id, statement, carry) => self.clear(id, statement, carry),
+            Input::Seal(id) => self.seal_delist(id),
+            Input::Clear(id, statement) => self.clear(id, statement),
             Input::Client(r) => self.client(r),
             Input::Claim { key, attempt } => self.claim(key, attempt),
             Input::Reply {
@@ -1179,6 +1312,7 @@ impl Draft<'_> {
             e.seq
         );
         match e.kind {
+            Funding { .. } => {}
             TradeExecuted {
                 maker_user_id,
                 maker_order_id,
@@ -1225,6 +1359,7 @@ impl Draft<'_> {
         ensure!(o.contract_id == e.contract_id, "wrong contract");
         let mut done = None;
         let end = match e.kind {
+            Funding { .. } => bail!("funding has no order"),
             TradeExecuted {
                 taker_side,
                 price,

@@ -176,7 +176,20 @@ macro_rules! oneofs {
     )+};
 }
 
-same!(u32, u64, i64, Option<i64>, Option<u64>, BTreeMap<u64, u32>);
+impl Wire<Option<proto::FundingSchedule>> for Option<FundingSchedule> {
+    fn encode(self) -> Option<proto::FundingSchedule> {
+        self.map(Wire::encode)
+    }
+
+    fn decode(value: Option<proto::FundingSchedule>) -> Option<Self> {
+        match value {
+            Some(s) => Wire::decode(s).map(Some),
+            None => Some(None),
+        }
+    }
+}
+
+same!(i32, u32, u64, i64, Option<u32>, Option<i64>, Option<u64>, BTreeMap<u64, u32>);
 
 enums! {
     Side { Bid, Ask }
@@ -201,12 +214,14 @@ structs! {
     ContractRules: ContractRules {
         tick_size, qty_step, min_qty, max_limit_qty, max_market_qty, min_notional,
         max_slippage_bps, max_fok_makers, max_open_orders_per_user, max_open_orders_by_user,
-        open_at_ns, close_at_ns,
+        open_at_ns, close_at_ns, funding,
     }
+    FundingSchedule: FundingSchedule { first_ns, interval_secs, interest_ppm, cap_ppm }
 }
 
 oneofs! {
     EventKind: event::Kind {
+        Funding { interval_secs, interest_ppm, cap_ppm, next_interval_secs }
         OrderAccepted { order_id, user_id, side, price, resting_qty }
         OrderRejected { order_id, user_id, reason }
         TradeExecuted {

@@ -21,6 +21,7 @@ data:
     [kafka]
     client = { "bootstrap.servers" = "kafka:9092" }
     topic = "match-events"
+    counter_topics = ["counter-0", "counter-1"]
 
     [s3]
     bucket = "matching-snapshots"

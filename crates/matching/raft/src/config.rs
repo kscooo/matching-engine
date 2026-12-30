@@ -41,6 +41,13 @@ pub enum RaftPayload {
         membership: LogId,
         target_version: u32,
     },
+    SetFundingInterval {
+        contract_id: ContractId,
+        expected_revision: u64,
+        after_ns: u64,
+        interval_secs: u32,
+        timestamp_ns: u64,
+    },
 }
 
 impl fmt::Display for RaftPayload {

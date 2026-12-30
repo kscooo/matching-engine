@@ -19,7 +19,15 @@ message Event {
     TradeExecuted trade_executed = 6;
     OrderCanceled order_canceled = 7;
     OrderAmended order_amended = 8;
+    Funding funding = 9;
   }
+}
+
+message Funding {
+  uint32 interval_secs = 1;
+  sint32 interest_ppm = 2;
+  sint32 cap_ppm = 3;
+  optional uint32 next_interval_secs = 4;
 }
 
 message OrderAccepted {

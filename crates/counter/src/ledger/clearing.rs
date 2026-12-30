@@ -4,14 +4,7 @@ use super::*;
 
 pub const SECOND: u64 = 1_000_000_000;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Schedule {
-    pub first_ns: u64,
-    pub interval_secs: u32,
-    pub interest_ppm: i32,
-    pub cap_ppm: i32,
-}
+pub use match_core::FundingSchedule as Schedule;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cut {
@@ -34,6 +27,35 @@ pub struct Progress {
     pub pending: Option<Cut>,
     pub last: Option<Statement>,
     pub remainder: i64,
+    #[serde(default)]
+    pub funding: Option<FundingTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct FundingTotals {
+    pub lots: i128,
+    pub amount: i128,
+    pub opening_remainder: i64,
+}
+
+impl FundingTotals {
+    fn apply(&mut self, lots: i64, unit: i128) -> Result<(i64, i64)> {
+        self.lots += i128::from(lots);
+        let exact = i128::from(self.opening_remainder)
+            .checked_sub(unit.checked_mul(self.lots).context("funding overflow")?)
+            .context("funding overflow")?;
+        let mut paid = exact / 1000;
+        let mut remainder = exact % 1000;
+        if remainder.abs() > 500 {
+            paid += exact.signum();
+            remainder -= 1000 * exact.signum();
+        }
+        let amount = i64::try_from(paid - self.amount)?;
+        self.amount = paid;
+        Ok((amount, i64::try_from(remainder)?))
+    }
 }
 
 impl Listing {
@@ -53,12 +75,14 @@ impl Progress {
         if let Some(c) = self.pending {
             return Some((c.time_ns, c.delist));
         }
-        let funding = market.funding.map(|s| {
-            self.last.map_or(s.first_ns, |prev| {
-                prev.cut
-                    .time_ns
-                    .saturating_add(u64::from(s.interval_secs) * SECOND)
-            })
+        let funding = market.funding.and_then(|s| match self.last {
+            None => Some(s.first_ns),
+            Some(prev) => s
+                .following(
+                    prev.cut.time_ns,
+                    self.interval_secs.unwrap_or(s.interval_secs),
+                )
+                .map(|next| next.first_ns),
         });
         let close = market
             .listing
@@ -90,9 +114,13 @@ impl Draft<'_> {
     pub(super) fn before_report(&mut self, event: MatchEvent) -> Result<Option<Output>> {
         let id = event.contract_id;
         let Some(m) = self.markets.get(&id).filter(|m| m.clearing) else {
+            ensure!(
+                !matches!(event.kind, Funding { .. }),
+                "funding not configured"
+            );
             return Ok(None);
         };
-        let p = self.progress(id);
+        let mut p = self.progress(id);
         if let Some(cut) = p.pending.or_else(|| p.last.map(|s| s.cut)) {
             if cut.delist {
                 ensure!(
@@ -105,61 +133,74 @@ impl Draft<'_> {
                 event.timestamp_ns >= cut.time_ns,
                 "report predates funding boundary"
             );
+            if p.pending.is_some() {
+                return Ok(Some(Output::Wait(id, cut.time_ns)));
+            }
         }
-        if let Some((at, delist)) = p.next(m)
+        if let Funding {
+            interval_secs,
+            interest_ppm,
+            cap_ppm,
+            next_interval_secs,
+        } = event.kind
+        {
+            let s = m.funding.context("funding not configured")?;
+            ensure!(
+                p.next(m) == Some((event.timestamp_ns, false))
+                    && (interval_secs, interest_ppm, cap_ppm)
+                        == (
+                            p.interval_secs.unwrap_or(s.interval_secs),
+                            s.interest_ppm,
+                            s.cap_ppm
+                        )
+                    && next_interval_secs.is_none_or(|secs| {
+                        secs != interval_secs && s.following(event.timestamp_ns, secs).is_some()
+                    })
+                    && self
+                        .cursor(id)
+                        .is_none_or(|e| e.timestamp_ns < event.timestamp_ns),
+                "invalid funding instruction"
+            );
+            p.pending = Some(Cut {
+                time_ns: event.timestamp_ns,
+                seq: event.seq,
+                delist: false,
+            });
+            self.changes.values.clearing.insert(id, p);
+        } else if let Some((at, delist)) = p.next(m)
             && event.timestamp_ns >= at
         {
-            if !delist {
-                return self.seal(id, Some(event)).map(Some);
-            }
-            if m.listing.is_none_or(|l| l.checked_ns < at) {
+            if m.listing
+                .is_none_or(|l| !l.confirms(at, self.now, self.ttl))
+            {
                 return Ok(Some(Output::Wait(id, at)));
             }
+            ensure!(delist, "missing funding instruction");
         }
         Ok(None)
     }
 
-    pub(super) fn seal(&mut self, id: u32, after: Option<MatchEvent>) -> Result<Output> {
+    pub(super) fn seal_delist(&mut self, id: u32) -> Result<Output> {
         let mut p = self.progress(id);
         let m = self.markets.get(&id).context("unknown contract")?;
         let (time_ns, delist) = p.next(m).context("no scheduled settlement")?;
-        let wait = Output::Wait(id, time_ns);
-        if p.pending.is_some() {
-            return Ok(wait);
-        }
-        let Some(l) = m
+        let seq = self.cursor(id).map_or(0, |e| e.seq);
+        let (at, final_seq) = m
             .listing
             .filter(|l| l.confirms(time_ns, self.now, self.ttl))
-        else {
-            return Ok(wait);
-        };
-        let mut seq = self.cursor(id).map_or(0, |e| e.seq);
-        if delist {
-            let (at, final_seq) = l.delisting.context("not yet delisted")?;
-            ensure!(
-                at == time_ns && seq >= final_seq,
-                "waiting for final reports"
-            );
-            seq = final_seq;
-        } else if let Some(e) = after {
-            ensure!(
-                seq.checked_add(1) == Some(e.seq) && e.timestamp_ns >= time_ns,
-                "invalid funding boundary"
-            );
-        } else {
-            ensure!(seq == l.last_seq, "waiting for pre-funding reports");
-        }
+            .and_then(|l| l.delisting)
+            .context("not yet delisted")?;
         ensure!(
-            delist || self.cursor(id).is_none_or(|e| e.timestamp_ns < time_ns),
-            "funding period already crossed"
+            delist && time_ns == at && seq >= final_seq,
+            "waiting for final reports"
         );
         p.pending = Some(Cut {
             time_ns,
-            seq,
+            seq: final_seq,
             delist,
         });
         self.changes.values.clearing.insert(id, p);
-        Ok(wait)
+        Ok(Output::Done)
     }
 
     fn retire(&mut self, user: u64, id: u32) -> Result<()> {
@@ -188,7 +229,7 @@ impl Draft<'_> {
         Ok(())
     }
 
-    pub(super) fn clear(&mut self, id: u32, s: Statement, mut carry: i64) -> Result<Output> {
+    pub(super) fn clear(&mut self, id: u32, s: Statement) -> Result<Output> {
         let p = self.progress(id);
         if p.last == Some(s) {
             return Ok(Output::Done);
@@ -199,6 +240,29 @@ impl Draft<'_> {
             p.pending == Some(cut) && (seq == cut.seq || cut.delist && seq > cut.seq),
             "wrong settlement boundary"
         );
+        let interval_secs = if cut.delist {
+            None
+        } else {
+            let marker = self.cursor(id).filter(|e| e.timestamp_ns == cut.time_ns);
+            let Some(Funding {
+                next_interval_secs, ..
+            }) = marker.map(|e| e.kind)
+            else {
+                bail!("missing committed funding instruction");
+            };
+            next_interval_secs.or(p.interval_secs)
+        };
+        for key in self
+            .active_batches
+            .iter()
+            .chain(self.changes.values.risk.batches.keys())
+        {
+            let b = self.latest(|state| state.risk.batches.get(key)).unwrap();
+            ensure!(
+                b.contract_id != id || !matches!(b.phase, Phase::InFlight(_)),
+                "waiting for local ADL receipt"
+            );
+        }
         let m = &self.markets[&id];
         ensure!(
             s.epoch > 0 && s.price_seq > 0 && (1..=counter_margin::MAX_PRICE).contains(&s.price),
@@ -229,6 +293,12 @@ impl Draft<'_> {
             .filter_map(|(&u, a)| affected(a).then_some(u))
             .collect();
         let mut insurance = 0i128;
+        let mut carry = p.funding.map_or(0, |_| p.remainder);
+        ensure!(carry.unsigned_abs() <= 500, "invalid funding remainder");
+        let mut totals = FundingTotals {
+            opening_remainder: carry,
+            ..Default::default()
+        };
         for user in users {
             if cut.delist {
                 self.retire(user, id)?;
@@ -241,9 +311,8 @@ impl Draft<'_> {
                     continue;
                 }
                 let unit = i128::from(s.price) * i128::from(rate);
-                let exact = i128::from(carry) - unit * i128::from(lots);
-                let amount = i64::try_from((exact + 500).div_euclid(1000))?;
-                carry = i64::try_from(exact - i128::from(amount) * 1000)?;
+                let amount;
+                (amount, carry) = totals.apply(lots, unit)?;
                 a.funding = add(a.funding, amount)?;
                 if system {
                     insurance += i128::from(amount);
@@ -282,14 +351,8 @@ impl Draft<'_> {
                     a.available = before;
                 } else if self.policy.is_some() && (isolated || last_cross) {
                     let floor = if isolated { before } else { 0 };
-                    if a.available < floor {
-                        let gap = floor
-                            .checked_sub(a.available)
-                            .context("insurance gap overflow")?;
-                        insurance -= i128::from(gap);
-                        cover = Some(gap);
-                        a.available = floor;
-                    }
+                    cover = a.cover(floor)?;
+                    insurance -= i128::from(cover.unwrap_or_default());
                 }
                 let n = self.risk_notice(user, a, "delist", id);
                 n.insurance = cover;
@@ -301,10 +364,6 @@ impl Draft<'_> {
                 n.adl = Some(0);
             }
         }
-        ensure!(
-            self.shard + 1 < self.shards || carry == 0,
-            "unbalanced funding"
-        );
         if insurance != 0 {
             self.settle_fund(self.fund()?, insurance.try_into()?)?;
         }
@@ -327,7 +386,9 @@ impl Draft<'_> {
             Progress {
                 pending: None,
                 last: Some(s),
+                interval_secs,
                 remainder: carry,
+                funding: if cut.delist { p.funding } else { Some(totals) },
             },
         );
         Ok(Output::Done)
