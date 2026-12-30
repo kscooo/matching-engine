@@ -1,22 +1,21 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/adl-service",
-    "crates/bar-writer",
-    "crates/counter-margin",
-    "crates/counter-server",
-    "crates/market-core",
-    "crates/market-service",
-    "crates/price-api",
-    "crates/price-service",
-    "crates/private-gateway",
-    "crates/public-gateway",
-    "crates/risk-engine",
-    "crates/match-core",
-    "crates/match-api",
-    "crates/match-raft",
-    "crates/match-server",
-    "crates/match-bench",
+    "crates/counter",
+    "crates/counter/margin",
+    "crates/counter/risk",
+    "crates/matching",
+    "crates/matching/core",
+    "crates/matching/protocol",
+    "crates/matching/raft",
+    "crates/market",
+    "crates/market/depth",
+    "crates/market/kline",
+    "crates/market/price",
+    "crates/market/price/protocol",
+    "crates/push/public",
+    "crates/push/private",
+    "crates/adl",
 ]
 
 [workspace.package]
@@ -34,7 +33,6 @@ clap = { version = "4.5", features = ["derive"] }
 crossbeam-utils = "0.8"
 futures = "0.3"
 hdrhistogram = "7.5"
-libc = "0.2"
 object_store = { version = "0.12.5", default-features = false, features = ["aws"] }
 openraft = { version = "0.10.2", features = ["serde", "tokio-rt", "type-alias"] }
 parking_lot = "0.12"
@@ -61,9 +59,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = { version = "0.14", default-features = false }
 
-match-core = { path = "crates/match-core" }
-match-api = { path = "crates/match-api" }
-match-raft = { path = "crates/match-raft" }
+match-core = { path = "crates/matching/core" }
+match-api = { path = "crates/matching/protocol" }
+match-raft = { path = "crates/matching/raft" }
 
 [profile.dev.package.sha2]
 opt-level = 3

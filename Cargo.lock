@@ -1567,27 +1567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "match-bench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures",
- "libc",
- "match-api",
- "match-core",
- "match-raft",
- "parking_lot",
- "rand 0.8.8",
- "serde_json",
- "tempfile",
- "tikv-jemallocator",
- "tokio",
- "tonic",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "match-core"
 version = "0.1.0"
 dependencies = [

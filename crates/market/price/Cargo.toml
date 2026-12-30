@@ -1,0 +1,23 @@
+[package]
+name = "price-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+futures.workspace = true
+price-api = { path = "protocol" }
+prost.workspace = true
+rdkafka.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -2,5 +2,4 @@
 *.profraw
 *.profdata
 dhat-heap.json
-bench_results/
 .DS_Store

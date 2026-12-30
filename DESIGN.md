@@ -1,14 +1,30 @@
-# Matching engine design
+# Perpetual exchange design
 
-[简体中文](./DESIGN.zh-CN.md) · [Deployment](./README.md) · [Benchmarks](./BENCHMARK.md)
+[简体中文](./DESIGN.zh-CN.md) · [Deployment](./README.md)
+
+## Source layout
+
+The three core domains under `crates/` are the counter, matching and market data. Use the package names in `Cargo.toml` for `cargo build -p`. One package can provide multiple independently deployed binaries.
+
+| Directory | Responsibility | Binaries |
+|---|---|---|
+| [counter/](crates/counter/DESIGN.md) | Accounts, orders and positions. `margin/` computes margin, `risk/` makes liquidation decisions and `settlement/` starts fill settlement. The counter applies funding and delisting settlements | `counter-server`, `counter-settle` |
+| [matching/](crates/matching/) | `core/` maintains order books, `raft/` handles replication and recovery, and `protocol/` defines gRPC interfaces and report encoding shared with the counter and market data | `match-server` |
+| [market/](crates/market/DESIGN.md) | The root package `market-core` shares aggregation rules. `depth/` rebuilds books and serves live queries, `kline/` persists minute bars, `price/` calculates the index and mark, and `price/protocol/` defines the price feed | `market-service`, `bar-writer`, `price-service` |
+| [push/](crates/push/DESIGN.md) | `public/` distributes market data by contract. `private/` delivers counter updates by authenticated user | `public-gateway`, `private-gateway` |
+| [history/](crates/history/DESIGN.md) | Archive terminal orders and their fills, serve history and report the archive watermark | `counter-archive` |
+| [admin/](crates/admin/DESIGN.md) | Document how to list, reschedule and delist contracts | External operator |
+| [adl/](crates/adl/DESIGN.md) | Select candidates across shards by contract and deliver tasks and receipts. The counter updates the ledger | `adl-service` |
+
+The [counter manifest](crates/counter/Cargo.toml) declares [settlement](crates/counter/settlement/main.rs) and [history](crates/history/main.rs) as separate binary targets. `cargo build --locked -p counter-server --bins` builds the counter, settlement and history service together.
 
 ## USDT linear perpetual flow
 
-The [counter](crates/counter-server/DESIGN.md) owns admission, holds and settlement by user shard. Voters and [risk scanners](crates/risk-engine/DESIGN.md) share [margin arithmetic](crates/counter-margin/DESIGN.md) and subscribe independently to the [price stream](crates/price-api/DESIGN.md). The [publisher](crates/price-service/DESIGN.md) derives a mark from the spot index and local book. Insufficient prices suspend new exposure and liquidation triggers while committed executions continue to settle.
+The [counter](crates/counter/DESIGN.md) owns admission, holds and settlement by user shard. Voters and [risk scanners](crates/counter/risk/DESIGN.md) share [margin arithmetic](crates/counter/margin/DESIGN.md) and subscribe independently to the [price stream](crates/market/price/protocol/DESIGN.md). The [publisher](crates/market/price/DESIGN.md) derives a mark from the spot index and local book. Insufficient prices suspend new exposure and liquidation triggers while committed executions continue to settle.
 
-The [market service](crates/market-service/DESIGN.md) recovers snapshots and updates from learners. Live queries and the [asynchronous writer](crates/bar-writer/DESIGN.md) use the same [aggregation rules](crates/market-core/DESIGN.md). The [public gateway](crates/public-gateway/DESIGN.md) distributes market data. The [private gateway](crates/private-gateway/DESIGN.md) routes account changes by authenticated user. Takeover and [ADL](crates/adl-service/DESIGN.md) are ledger transfers and produce no public trades.
+The [market service](crates/market/depth/DESIGN.md) recovers snapshots and updates from learners. Live queries and the [asynchronous writer](crates/market/kline/DESIGN.md) use the same [aggregation rules](crates/market/DESIGN.md). The [public gateway](crates/push/public/DESIGN.md) distributes market data. The [private gateway](crates/push/private/DESIGN.md) routes account changes by authenticated user. Takeover and [ADL](crates/adl/DESIGN.md) are ledger transfers and produce no public trades.
 
-Settlement and ADL consumers disable automatic topic creation, offset storage and commits. [adl-service](crates/adl-service/DESIGN.md#deployment) serves rankings and subscribes to the shared delivery group once partition leaders are visible. Settlement retries unknown topics or partitions for up to 30 seconds. Other settlement receive errors propagate immediately. A settlement group may join before its only partition is visible and receive an empty assignment without an error. By default the settlement consumer refreshes topic metadata every second so it can take that partition once available. An explicit `topic.metadata.refresh.interval.ms` takes precedence. Commits follow business completion. Shard indexes, execution sequences, book updates, publisher epochs and Kafka offsets each have their own scope.
+Settlement and ADL consumers disable automatic topic creation, offset storage and commits. [adl-service](crates/adl/DESIGN.md#deployment) serves rankings and subscribes to the shared delivery group once partition leaders are visible. Settlement retries unknown topics or partitions for up to 30 seconds. Other settlement receive errors propagate immediately. A settlement group may join before its only partition is visible and receive an empty assignment without an error. By default the settlement consumer refreshes topic metadata every second so it can take that partition once available. An explicit `topic.metadata.refresh.interval.ms` takes precedence. Commits follow business completion. Shard indexes, execution sequences, book updates, publisher epochs and Kafka offsets each have their own scope.
 
 On an empty local assignment the settlement process inspects its group every two seconds. If the coordinator reports one member in a stable group and the assignment is still empty, the process leaves and subscribes again. This repairs an empty assignment made while brokers disagreed about the new partition. A standby in a multi-member group does not trigger this repair. Permit group description for recovery. If inspection fails, the consumer logs the error and continues polling. This operation never advances an offset.
 
@@ -16,10 +32,15 @@ On an empty local assignment the settlement process inspects its group every two
 
 ```mermaid
 flowchart LR
-    A[Listing service] -->|ContractAdmin| V["3 voters, 1 leader"]
-    A -->|Schedule| G[Gateway] -->|Submit| V
+    A[External administration] -->|ContractAdmin| V["3 voters, 1 leader"]
+    A -->|Schedule| G[Counter] -->|Submit| V
     A -->|Schedule| D[Market data service]
     V -->|Leader sends reports| Q[(Kafka / Redpanda)]
+    Q -->|Settlement| G
+    G -->|Account changes| I[Private gateway]
+    G -->|Terminal orders via Kafka| H[History service]
+    D -->|Depth, trades and candles| P[Public gateway]
+    X[Price service] -->|Index and mark| P
     V -->|Log| S[Snapshot learner] -->|Snapshot| B[(S3)] -->|Restore| V
     V -->|Log| M[Market data learner] -->|gRPC| D
     M -->|gRPC| U[Market maker]
@@ -31,11 +52,11 @@ The leader replicates commands and time. Every replica applies them in commit or
 
 ## Order entry
 
-The gateway handles authorization, balances, positions, `reduce_only` and unique order IDs per contract. Any hosting node accepts [Submit](./crates/match-api/proto/order_entry.proto) and forwards to the leader. Each stream preserves submission order per contract. Failover may interrupt or reorder execution. Match one reply per request by `request_id`, with up to 8,192 outstanding.
+The entry point authenticates and authorizes callers. The counter handles balances, positions, `reduce_only` and unique order IDs per contract. Any hosting node accepts [Submit](./crates/matching/protocol/proto/order_entry.proto) and forwards to the leader. Each stream preserves submission order per contract. Failover may interrupt or reorder execution. Match one reply per request by `request_id`, with up to 8,192 outstanding.
 
 The default group queue holds 8,192 commands. Each batch writes one entry per contract. New orders and amends expire after five seconds in the queue. The engine never retries an order automatically.
 
-| Reply | Gateway action |
+| Reply | Counter action |
 |---|---|
 | `Executed` | Applied. A nonzero `reject_reason` means business rejection |
 | `OUTCOME_UNKNOWN` or lost reply | Reconcile reports by contract and order ID through the known `last_seq`. Retry unchanged only if still needed |
@@ -53,17 +74,11 @@ Client reference rules differ across [Hyperliquid](https://hyperliquid.gitbook.i
 
 ## Listing and delisting
 
-The listing service informs matching, the gateway and market data separately. [ContractAdmin](./crates/match-api/proto/contract_admin.proto) confirms only this group's commit and application. Start `ListContract` at revision 0. Retrying the same plan is safe. To reschedule, call `GetContract` and pass its `revision`. Only times may change. Opening locks at open and closing locks at expiry.
-
-The window is `[open_at_ns, close_at_ns)`, open immediately and indefinitely by default. Pending books accept subscriptions. The leader checks on enqueue and batching. Replicas recheck log time and return `ContractNotOpen` outside the window. The leader checks expiry every 100 ms, logs delistings and catches up after restart or failover. Rescheduling can invalidate a queued expiry.
-
-`GetContract.timestamp_ns` gives the monotonic time already applied to the book. For funding on a quiet market the counter calls `FenceContract`. The matching leader timestamps and commits an empty batch. Later events are at least that recent. Retries advance neither the report sequence nor the listing revision. No orders, trades or depth updates are emitted.
-
-Expiry sets `CLOSING` until all orders are canceled, then `DELISTED`. Emergency `DelistContract` also works before opening. Expect one `ContractDelisted` cancellation per resting order. The first delisting persists the earlier of the scheduled and actual stop as `delisted_at_ns`, and the sequence after all cancellations as `delisted_seq`. Read both via `GetContract`. Later rejections only advance `last_seq`. Consume through the cancellation boundary before [closing residual positions](crates/counter-server/DESIGN.md#funding-and-delisting). Other contracts in the group wait. Relisting or changing rules needs a new ID.
+[Contract administration](crates/admin/DESIGN.md) coordinates contract IDs and schedules. Matching enforces the trading window and cancels resting orders at expiry. The counter waits for the final cancellation report before closing residual positions.
 
 ## Order book
 
-Price levels use FIFO with O(1) cancellation. Prices use `i64`, quantities `u64` and intermediates `u128`. Set [ContractRules](./crates/match-core/src/types.rs) when listing.
+Price levels use FIFO with O(1) cancellation. Prices use `i64`, quantities `u64` and intermediates `u128`. Set [ContractRules](./crates/matching/core/src/types.rs) when listing.
 
 - Market orders use IOC. Apply slippage to the best opposite price, round buys down and sells up to the tick, then take the stricter of that and `price_limit`. Reject an empty opposite side.
 - Self-trades cancel the maker and continue. FOK checks up to 1,000 makers by default. Own orders count toward the cap but provide no liquidity. The default limit of 500 resting orders per user spans both sides and allows overrides. At the cap, taking and amending still work. A partially filled GTC cancels its remainder.
@@ -71,19 +86,19 @@ Price levels use FIFO with O(1) cancellation. Prices use `i64`, quantities `u64`
 
 ## Delivery and market data
 
-Leaders deliver [events](./crates/match-api/proto/events.proto) at least once to partition 0 of one topic. Use `match_api::EventBatch::decode`, deduplicate by contract and `seq`, stop and alert on gaps. Limit messages to 900,000 bytes and five in flight per group. Confirm the first alone. On failure restart the session from the contiguous confirmed watermark. At 1 GiB pending, reject new orders and amends but allow cancellation. At 2 GiB pause application.
+Leaders deliver [events](./crates/matching/protocol/proto/events.proto) at least once to partition 0 of one topic. Use `match_api::EventBatch::decode`, deduplicate by contract and `seq`, stop and alert on gaps. Limit messages to 900,000 bytes and five in flight per group. Confirm the first alone. On failure restart the session from the contiguous confirmed watermark. At 1 GiB pending, reject new orders and amends but allow cancellation. At 2 GiB pause application.
 
 Use at least three replicas, `min.insync.replicas=2`, no compaction, unclean elections or Redpanda write caching. Producers enforce idempotence, `enable.gapless.guarantee=true` and `message.timeout.ms=0`.
 
-Use a nonleader for [market data](./crates/match-api/proto/market_data.proto). The leader returns `UNAVAILABLE`. Call `Subscribe` before `GetDepth` and discard deltas already in the depth snapshot. Replace each level with its absolute quantity and order count. Zero orders remove a level. Internal `SubscribeFills` sends a cursor, then fills with both parties’ IDs. Recover gaps from MQ.
+Use a nonleader for [market data](./crates/matching/protocol/proto/market_data.proto). The leader returns `UNAVAILABLE`. Call `Subscribe` before `GetDepth` and discard deltas already in the depth snapshot. Replace each level with its absolute quantity and order count. Zero orders remove a level. Internal `SubscribeFills` sends a cursor, then fills with both parties’ IDs. Recover gaps from MQ.
 
 The server ends subscriptions with `ABORTED` on snapshot installation, promotion to leader, shutdown or a full backlog (default 65,536 items). Resubscribe and realign after any gap or disconnect. Losing contact with the leader may leave streams open, so monitor lag. Market makers can use a dedicated market data learner to avoid snapshot pauses.
 
 ## Upgrades and replay
 
-Upgrade followers first. Use [GetVersions](./crates/match-api/proto/upgrade.proto) to check all members and equal version ceilings. `ActivateAllGroups` commits independently per group and supports retries. Only V1 is active today. Downgrades are forbidden. Snapshots record the version and activation index. Retire rules only after the rollback window and once every group can recover entirely from post-activation snapshots and WAL.
+Upgrade followers first. Use [GetVersions](./crates/matching/protocol/proto/upgrade.proto) to check all members and equal version ceilings. `ActivateAllGroups` commits independently per group and supports retries. Only V1 is active today. Downgrades are forbidden. Snapshots record the version and activation index. Retire rules only after the rollback window and once every group can recover entirely from post-activation snapshots and WAL.
 
-New versions must read existing [snapshots](./crates/match-raft/src/storage/snapshot.rs). The MessagePack body uses field names. Add fields with `Option` or `#[serde(default)]`. The `bincode` header is positional. Layout changes require a decoder for the old format.
+New versions must read existing [snapshots](./crates/matching/raft/src/storage/snapshot.rs). The MessagePack body uses field names. Add fields with `Option` or `#[serde(default)]`. The `bincode` header is positional. Layout changes require a decoder for the old format.
 
 ### Readiness during a rollout
 
@@ -101,4 +116,4 @@ Watch local durable snapshots. Disable automatic post-build purge and trigger `p
 
 Group closed 128 MiB segments in pairs. Wait for `purged` at each boundary, then allow 50 ms for orders between batches. One snapshot drains an idle backlog. The flush worker persists the purge record, removes files and syncs the directory. Wait for completion beyond the early flush callback and stop the group on error.
 
-Monitor [group metrics](./crates/match-raft/src/metrics.rs), watermark lag, WAL growth, free space and recovery points. If a batch still stalls orders on the target volume, evaluate a separate deletion worker in `chunked-wal`. Preserve restart cleanup, lock lifetime and failure reporting.
+Monitor [group metrics](./crates/matching/raft/src/metrics.rs), watermark lag, WAL growth, free space and recovery points. If a batch still stalls orders on the target volume, evaluate a separate deletion worker in `chunked-wal`. Preserve restart cleanup, lock lifetime and failure reporting.
