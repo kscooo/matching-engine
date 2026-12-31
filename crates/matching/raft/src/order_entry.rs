@@ -186,7 +186,10 @@ impl OrderEntryService {
                 Ok(_) => {
                     let command = Wire::decode(request.command);
                     let command = command.ok_or(Failure::InvalidRequest)?;
-                    let queued = group.batcher.enqueue(contract_id, command)?;
+                    let queued =
+                        group
+                            .batcher
+                            .enqueue(contract_id, command, request.risk_revision)?;
                     return Ok(Leader::Here(queued));
                 }
                 Err(forward) => forward,

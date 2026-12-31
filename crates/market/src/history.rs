@@ -72,7 +72,7 @@ impl Update {
         }
         match self {
             Self::Event(e) => {
-                if let Some(t) = Trade::from_event(e)? {
+                if let Some(t) = Trade::from_event(&e)? {
                     agg.trade(t);
                 }
             }
@@ -170,7 +170,7 @@ async fn store(tx: &mut Tx<'_>, record: &Record, id: u32, updates: &[Update]) ->
         }
         let bars = match update {
             Update::Event(e) => {
-                let Some(t) = Trade::from_event(*e)? else {
+                let Some(t) = Trade::from_event(e)? else {
                     continue;
                 };
                 ids.push(t.seq.to_be_bytes().to_vec());

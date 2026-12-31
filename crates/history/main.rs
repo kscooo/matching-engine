@@ -164,6 +164,22 @@ fn store(archive: &Archive, item: Terminal) -> Result<bool> {
 
 async fn consume(config: &Config, archive: &Arc<Archive>) -> Result<()> {
     let consumer = settlement::consumer(config.client.clone())?;
+    tokio::task::block_in_place(|| -> Result<()> {
+        let metadata = consumer.fetch_metadata(Some(&config.topic), Duration::from_secs(2))?;
+        let topic = metadata
+            .topics()
+            .iter()
+            .find(|t| t.name() == config.topic && t.error().is_none())
+            .context("archive topic unavailable")?;
+        ensure!(
+            topic.partitions().len() == usize::from(config.shards),
+            "archive partition count mismatch"
+        );
+        for partition in topic.partitions() {
+            consumer.fetch_watermarks(&config.topic, partition.id(), Duration::from_secs(2))?;
+        }
+        Ok(())
+    })?;
     consumer.subscribe(&[&config.topic])?;
     loop {
         let record = settlement::next_record(&consumer).await?;

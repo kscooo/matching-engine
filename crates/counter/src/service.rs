@@ -115,6 +115,9 @@ fn outcome(receipt: &Receipt) -> Value {
     if let Some(id) = receipt.order_id {
         result["order_id"] = json!(id);
     }
+    if let Some(end) = receipt.stop_end {
+        result["stop_end"] = json!(end);
+    }
     if let Some(seq) = receipt.settled_seq {
         result["settled_seq"] = json!(seq);
     }
@@ -143,6 +146,7 @@ struct Read {
     min_index: u64,
     timeout_ms: u64,
     client_id: Option<u64>,
+    contract_id: Option<u32>,
     consistent: bool,
 }
 
@@ -164,7 +168,7 @@ async fn read(State(app): State<App>, Path(user): Path<u64>, Query(q): Query<Rea
             return Err((StatusCode::GATEWAY_TIMEOUT, "not applied".into()));
         }
     }
-    let (applied, account, receipt, hot, archived) = {
+    let (applied, account, receipt, hot, archived, levels) = {
         let inner = g.sm.inner.read();
         let state = &inner.state;
         let hot: Vec<_> = state
@@ -182,10 +186,45 @@ async fn read(State(app): State<App>, Path(user): Path<u64>, Query(q): Query<Rea
             receipt,
             hot,
             state.archived,
+            if let (Some(cfg), Some(id)) = (&g.risk.policy, q.contract_id) {
+                let table = state.risk.table(&cfg.rules);
+                let rules = table.get(&id).ok_or_else(|| invalid("invalid contract"))?;
+                Some((
+                    id,
+                    state.risk.tiers.get(&id).map_or(0, |v| v.revision),
+                    rules.clone(),
+                ))
+            } else {
+                None
+            },
         )
     };
     let mut view = json!(account);
+    view.as_object_mut().unwrap().remove("opened");
     if g.risk.policy.is_some() {
+        if let Some((id, revision, rules)) = levels {
+            let tiers = rules
+                .tiers
+                .iter()
+                .map(|r| {
+                    json!({
+                        "cap": r.cap,
+                        "max_leverage": r.max_leverage,
+                        "bps": r.bps,
+                        "deduction": r.deduction
+                    })
+                })
+                .collect::<Vec<_>>();
+            let leverage = account.risk.leverage.get(&id).copied().unwrap_or_else(|| {
+                counter_margin::DEFAULT_LEVERAGE.min(rules.tiers[0].max_leverage)
+            });
+            view["risk"]["leverage"][id.to_string()] = json!(leverage);
+            view["risk"]["tiers"][id.to_string()] = json!(tiers);
+            view["risk"]["revision"][id.to_string()] = json!(revision);
+            if let Some(fixed) = rules.fixed_mm {
+                view["risk"]["fixed_mm"][id.to_string()] = json!(fixed);
+            }
+        }
         view["locks"] = json!(account.locks.keys().collect::<Vec<_>>());
     } else {
         view.as_object_mut().unwrap().remove("risk");

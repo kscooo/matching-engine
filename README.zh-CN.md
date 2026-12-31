@@ -25,7 +25,7 @@ Perp Exchange 是一个 **USDT 本位线性永续合约交易系统**，覆盖�
 
 **柜台受理、撮合执行、结算入账是三个不同的时点。** [委托回执](./crates/counter/DESIGN.zh-CN.md#受理与对账)可以查到发单状态和对应的结算回报序号。
 
-当前[合约规格](./crates/counter/margin/DESIGN.zh-CN.md)按整数 USDT/BTC 报价，每张代表 0.001 BTC。柜台以微 USDT 记账，初始保证金率固定为 10%。
+当前[合约规格](./crates/counter/margin/DESIGN.zh-CN.md)按整数 USDT/BTC 报价，每张代表 0.001 BTC。柜台以微 USDT 记账，默认杠杆取 10 倍与首档上限的较小值。启用风控后，用户可[按合约调整杠杆](./crates/counter/DESIGN.zh-CN.md#杠杆)。
 
 ## 行情与风控
 

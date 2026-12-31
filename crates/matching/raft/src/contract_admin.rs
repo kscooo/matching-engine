@@ -5,6 +5,7 @@ use match_api::proto::contract_admin_client::ContractAdminClient;
 use match_api::proto::contract_admin_server::ContractAdmin;
 use match_api::proto::{
     ContractInfo, ContractReply, ContractRequest, ListContractRequest, SetFundingIntervalRequest,
+    SetRiskTiersRequest,
 };
 use match_core::{ContractId, ContractRules, FundingSchedule};
 use openraft::ReadPolicy;
@@ -71,6 +72,7 @@ async fn write(
         Status::unknown(format!("the outcome is unknown, send it again: {reason}"))
     };
     let interval = matches!(payload, RaftPayload::SetFundingInterval { .. });
+    let tiers = matches!(payload, RaftPayload::SetRiskTiers { .. });
     let written = timeout(TIMEOUT, raft.client_write(payload)).await;
     let written = written.map_err(|e| unknown(&e))?.map_err(|e| match e {
         RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => {
@@ -80,7 +82,9 @@ async fn write(
     })?;
     let applied = written.response().first();
     let applied = applied.ok_or_else(|| {
-        if interval {
+        if tiers {
+            Status::failed_precondition("stale revision or closed contract")
+        } else if interval {
             Status::failed_precondition(
                 "funding schedule, revision or next settlement time does not match",
             )
@@ -117,6 +121,37 @@ impl ContractAdmin for ContractAdminService {
             timestamp_ns,
         };
         write(raft, group_id, list).await
+    }
+
+    async fn set_risk_tiers(
+        &self,
+        request: Request<SetRiskTiersRequest>,
+    ) -> Result<Response<ContractReply>, Status> {
+        let request = request.into_inner();
+        let contract_id = request.contract_id;
+        let (group_id, raft) = match self.leader(contract_id)? {
+            Leader::Here(group_id, raft) => (group_id, raft),
+            Leader::There(mut client) => return client.set_risk_tiers(request).await,
+        };
+        let expected_revision = request.expected_revision;
+        if expected_revision == 0 {
+            return Err(Status::invalid_argument("expected revision required"));
+        }
+        let tiers = Vec::<match_core::RiskTier>::decode(request.tiers)
+            .ok_or_else(|| Status::invalid_argument("invalid risk tiers"))?;
+        match_core::compile_tiers(&tiers).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.contract(&raft, contract_id).await?;
+        write(
+            raft,
+            group_id,
+            RaftPayload::SetRiskTiers {
+                contract_id,
+                expected_revision,
+                tiers,
+                timestamp_ns: unix_ns(),
+            },
+        )
+        .await
     }
 
     async fn set_funding_interval(
@@ -190,6 +225,7 @@ impl ContractAdmin for ContractAdminService {
             contract_id,
             timestamp_ns: unix_ns(),
             commands: Vec::new(),
+            risk_revisions: Vec::new(),
         };
         write(raft, group_id, fence).await
     }

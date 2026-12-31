@@ -61,7 +61,11 @@ pub(crate) struct DownstreamBatch {
 
 impl DownstreamBatch {
     fn bytes(&self) -> u64 {
-        size_of_val(&*self.events) as u64
+        let extra = match self.events.last().map(|e| &e.kind) {
+            Some(match_core::EventKind::RiskTiers { tiers, .. }) => size_of_val(&**tiers),
+            _ => 0,
+        };
+        (size_of_val(&*self.events) + extra) as u64
     }
 }
 
@@ -211,7 +215,7 @@ impl Relay {
         let mut encoder = BatchEncoder::new(self.outbox.config.max_record_bytes);
         while let Some(batch) = self.queue.front() {
             let rest = &batch.events[self.offset..];
-            let sealed = rest.iter().take_while(|&&event| encoder.push(event));
+            let sealed = rest.iter().take_while(|&event| encoder.push(event.clone()));
             let sealed = sealed.count();
             if sealed > 0 {
                 header.last_log_index = batch.log_index;

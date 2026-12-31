@@ -158,7 +158,7 @@ async fn fills(m: &Market, start: u64, mut stream: Streaming<FillBatch>) -> Resu
                 "out-of-order fill"
             );
             seq = event.seq;
-            let trade = Trade::from_event(event)?.context("non-trade on fills")?;
+            let trade = Trade::from_event(&event)?.context("non-trade on fills")?;
             let cursor = &mut v.trades.cursor;
             if seq <= cursor.seq {
                 continue;

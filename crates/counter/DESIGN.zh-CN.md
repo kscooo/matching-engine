@@ -18,7 +18,7 @@
 * Binance USDⓈ-M 的 `newClientOrderId` 在活动委托中唯一，单向仓可用 `reduceOnly`。部分成交后修改到 `quantity <= executedQty` 会撤单。柜台遵循现有撮合的撤余量语义，保留原总量、累计和撤单原因。[Trade API](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade) [Python connector](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/trade_api.py)
 * 模式、杠杆和标记价会影响保证金及预计强平价。资金费率有独立的周期和来源。[保证金](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margining) [强平](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations) [资金费](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding) [Bybit 仓位](https://bybit-exchange.github.io/docs/v5/position) [Bybit 行情](https://bybit-exchange.github.io/docs/v5/market/tickers)
 
-使用 USDT、固定 10 倍初始杠杆和带符号的净仓。启用风控时可按合约切换逐仓。没有双向仓索引、币种选择、借贷余额、交割日、可选杠杆或多套客户端订单标识。柜台处理订单冻结、逐笔手续费和已实现盈亏，按配置处理资金费和下币清算。风险阈值按当前仓位和标记价重算，不持久化预计强平价。
+使用 USDT 和带符号的单向净仓。启用风控时可按合约切换逐仓。没有双向仓索引、币种选择、借贷余额、交割日或多套客户端订单标识。柜台处理订单冻结、逐笔手续费和已实现盈亏，按配置处理资金费和下币清算。风险阈值按当前仓位和标记价重算，不持久化预计强平价。
 
 ## 受理与对账
 
@@ -41,7 +41,59 @@
 | `shard`、`log_index` | 柜台受理组与该批次的日志位置。`GET /account/42?shard=0&min_index=20&timeout_ms=1500` 在本地副本等待应用，超时返回 504，最长等待 10 秒。普通读允许滞后，`consistent=true` 在 Leader 执行 ReadIndex |
 | `receipt` | `delivery` 记录本地完成、待发、发出中、结果未知、可重试、明确未发或撮合回包。`Executed` 的日志位置、截至序号、成交次数与拒绝原因来自撮合。`settled_seq` 是该请求被回报确认的位置。订单后续变化查活动单与终态。用 `client_id` 查询回执。503 或断流后使用原键及原动作重试 |
 
-账本的 `available` 可用于新业务，`frozen` 为全部在途及活动单占用，`positions` 按合约保存净张数、未平成本和已交保证金。`fees`、`realized` 是累计手续费及已实现盈亏，已反映在可用资金中。初始冻结以买入保护价或卖出合约硬上限为最坏成交价，留足初始保证金与 taker 费。所有市场参与者须遵守同一硬上限。开仓及首次投递前复核已有仓位净浮亏。成交释放对应冻结，将成交保证金移入仓位，平仓按比例返还保证金并结转盈亏。手续费在本片同一结果内贷记专用系统账户。
+账本的 `available` 可用于新业务，`frozen` 为全部在途及活动单占用，`positions` 按合约保存净张数、未平成本和已交保证金。`fees`、`realized` 是累计手续费及已实现盈亏，已反映在可用资金中。初始冻结以买入保护价或卖出合约硬上限为最坏成交价，留足初始保证金与 taker 费。所有市场参与者须遵守同一硬上限。受理与投递前同时检查已有仓位和待成交敞口。成交释放对应冻结，将成交保证金移入仓位，平仓按比例返还保证金并结转盈亏。手续费在本片同一结果内贷记专用系统账户。
+
+### 杠杆
+
+启用 `risk` 后，通过柜台内部 `POST /write` 受理用户请求。调用方沿用下单身份与幂等键。下例为用户 42 在合约 1 上选择 5 倍。
+
+```json
+{"user_id":42,"client_id":3,"action":{"Leverage":{"contract_id":1,"leverage":5}}}
+```
+
+* 运营在 `risk.rules[合约号].tiers` 的每个维持保证金档设置 `max_leverage`，正整数 `u32`，随档位不升。缺省值为 10。新账户默认值取首档上限与 10 的较小者。用户选择的正整数倍数由所属分片记在 `risk.leverage[合约号]`，多空共用，平仓和切换全逐仓均保留，下币清除。未启用风控时沿用 10 倍并拒绝调杠杆。
+* 按标记价 ×（净仓绝对张数 + 同合约全部未成交增仓张数）× 1000 得到微 USDT 敞口。首个 `cap` 大于或等于该值的档位决定上限。改单在途取原单和新单剩余量较大者，撤单待确认仍计入，平仓和止损不抵减。新单、改单、明确未发的重试和调杠杆均复核。价格跨档时保留原选择和已挂委托，超限时拦截增仓，允许撤单和只减仓，确认成交始终入账。维持额仍按现仓计量。
+* 对成本 C 和杠杆 L，令 I(C,L) = ceil(C/L)。调杠杆将 I(C,新) − I(C,旧) 从可用余额转入已交保证金，负值反向转移。保留逐仓增减保、资金费和部分平仓余数。对未成交增仓单按新倍数逐张重冻，保留原费率和价格保护。新成交按累计成本的 I 之差入账，逐仓最坏成交预检按单张向下取整。部分平仓仍按比例释放，最后一笔取尽余数。
+* 柜台在账户副本复核实时报价、账期、锁、可用额、浮亏、维持额、预计退出费、最坏成交和已有平仓保护。逐仓还复核资金来源的全仓池。失败不写账户或回执。成功一次提交选择、保证金、冻结、余额和 `Local` 回执，私推 `event=leverage`。无需重新排队撮合。柜台 `GET /account/42?contract_id=1` 和私有网关 `GET /account?contract_id=1` 返回生效倍数与该合约的 `risk.tiers["1"]`。档位仅在查询时生成。
+* [配置示例](../adl/DESIGN.md)中的两档为 10 倍和 5 倍，具体上限由运营确定。首次升级先暂停写入并备份，同步升级全部柜台及扫描副本。保留旧 WAL、快照和清算配置身份。旧数据首次启用时各首档须至少 10 倍，以保留未记录倍数的仓位和挂单原始口径。旧档位结构按原编码校验，另由各片 `leverage.meta` 固定含倍数的配置，跨版本或上限不一致的副本不能互相复制。上线后更改静态上限需迁移。启用后不能直接降级。
+
+2026-12-30 按单向合约复核。下列官方接口及客户端用于核对范围、字段和编码。冻结、舍入、恢复和调杠杆提交顺序由本账本定义。
+
+| 官方文档与客户端 | 采用范围与差异 |
+|---|---|
+| [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margin-tiers) · [updateLeverage](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-leverage) · [Python 8d8e554](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/8d8e554faf30b53be91deb69679aba4ee8cdf626/hyperliquid/exchange.py#L389-L405) | 永续采用 USDC 抵押。参考分档上限和按 `asset` 设置整数 `leverage`，本系统单独设置保证金模式，维持率独立配置 |
+| [Bybit V5](https://bybit-exchange.github.io/docs/v5/position/leverage) · [riskLimitValue](https://bybit-exchange.github.io/docs/v5/market/risk-limit) · [Risk Limit](https://www.bybit.com/en/help-center/article/Risk-Limit-Perpetual-and-Expiry-Contracts) · [pybit 6ca5c9a](https://github.com/bybit-exchange/pybit/blob/6ca5c9a7afeda8d1af764880de513ef415be2897/pybit/_v5_position.py#L29-L55) | UTA 线性 USDT 单向模式买卖杠杆相同。按标记价合计现仓和增仓委托，排除只减仓。取官方要求的正倍数，忽略 SDK 注释中不适用的零值 |
+| [OKX V5](https://www.okx.com/docs-v5/en/#trading-account-rest-api-set-leverage) · [tiers](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-position-tiers) · [Agent Trade Kit 7abe885](https://github.com/okx/agent-trade-kit/blob/7abe885ca150cefc4f863f0d4b2240a5629508e9/packages/core/src/tools/contract-trade.ts#L427-L471) | USDT SWAP 净仓按合约和保证金模式设置 `lever`。沿用账户模式，省略方向 |
+| [Binance USDⓈ-M](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade#change-initial-leverage) · [brackets](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account#notional-and-leverage-brackets) · [Python 4a34b44](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/trade_api.py#L589-L630) · [account](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/account_api.py#L853-L889) | 单向合约以 `symbol` 和整数 `leverage` 调整，逐档 `initialLeverage` 表示上限。采用本地合约号和微 USDT 上界 |
+
+### 在线换档
+
+[管理端](../admin/DESIGN.zh-CN.md#在线调整风险档位)按合约写入一份新表。每片以撮合回报序号为生效边界，遇未结清的资金费先等待。一次柜台提交包含版本、编译后的档位、账户变更、待撤单和回报游标。启动表保持不变，覆盖表优先并取代该合约的固定维持额。快照及日志重建覆盖表，整表缓存随变更失效。同批按序读取前面的修改，缺号、倒退版本和非法表拒绝入账。重复回报沿用原去重规则。
+
+* 仓位沿用所选倍数和实交保证金，保留增减保、资金费和舍入余数。首档变化时将有仓或有单账户原先隐含的倍数记为选择。未选择且无仓无单的账户按新首档取默认值。超上限时禁止继续增仓，可撤单、只减仓或主动调整到合规倍数。维持额立即按新表及标记价计算。更新受影响用户版本，扫描副本重建这些用户的触发价格。即使价格不动也重算预警、解冻、降档强平或接管。主柜台按新版本复算提案。强平中的委托沿用原终态流程，已发 ADL 的任务号、成交价和回执保持不变。
+* 重新验证该合约的增仓委托，按原冻结、标记敞口、维持额和最坏成交检查整个保证金范围。保留按订单号从早到晚可同时满足条件的最长前缀。已申请撤单的委托不再争用保留名额，确认前仍占资金和新单额度。缺少有效价格时撤回无法核实的增仓单。只减仓和条件平仓沿用原规则。确定尚未发送的委托可本地撤回，其他挂单通过原通道发撤单。撮合处理撤单前仍可能成交，按回报结算，终态释放余量。后续涨档不恢复已撤订单。
+* `GetContract` 提前看到更新时柜台暂缓该合约增仓、调杠杆、减保及关联强平提案。报单逐笔带 `risk_revision`，由柜台在发送前复核并记录。结果未知的重发沿用原版本，不能改用新版本绕过检查。撮合按同一日志中的逐笔版本拒绝过期增仓和改单，返回 `StaleRisk`。撤单和已由柜台验证的只减仓可通过。管理版本的其他变动不导致误拒。
+
+2026-12-31 按单向永续核对下列官方规则和客户端代码。公开资料未给出统一的后台更新接口、撤单顺序或宽限期。整表替换、生效顺序和保留策略由本系统定义。
+
+| 公开资料及 SDK | 适用范围与字段 |
+|---|---|
+| [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margin-tiers) · [Python 8d8e554](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/8d8e554faf30b53be91deb69679aba4ee8cdf626/hyperliquid/info.py#L273-L290) | USDC 永续的 `marginTableId` 关联档位。采用扣除额连续公式。本系统独立配置维持率，不从最大杠杆推算 |
+| [Bybit V5](https://bybit-exchange.github.io/docs/v5/market/risk-limit) · [position](https://bybit-exchange.github.io/docs/v5/position) · [pybit 6ca5c9a](https://github.com/bybit-exchange/pybit/blob/6ca5c9a7afeda8d1af764880de513ef415be2897/pybit/_v5_market.py#L250-L263) | UTA 线性 USDT 的 `riskLimitValue`、`maxLeverage`、`maintenanceMargin`、`mmDeduction`。参考 `isReduceOnly` 风控限制。省去平台专有的调整时点 |
+| [OKX V5](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-position-tiers) · [Agent Trade Kit 7abe885](https://github.com/okx/agent-trade-kit/blob/7abe885ca150cefc4f863f0d4b2240a5629508e9/packages/core/src/tools/contract-trade.ts#L427-L471) | USDT SWAP 净仓的 `maxSz`、`mmr`、`maxLever`。工具核实杠杆与保证金模式参数。按本系统名义价值定义上界 |
+| [Binance USDⓈ-M](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account#notional-and-leverage-brackets) · [2026-12-29](https://www.binance.com/en/support/announcement/detail/5fcd43a991f3444ab7ba748f3f315f6c) · [Python 4a34b44](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/account_api.py#L853-L889) | 单向 USDT 永续的 `notionalCap`、`initialLeverage`、`maintMarginRatio`、`cum`。公告说明调整会影响存量仓位 |
+
+### 开仓预检与只减仓
+
+2026-12-30 核对单向净仓。Hyperliquid 提供连续维持档位的参考。Bybit 全仓考虑订单损失，平仓豁免最小名义额且保留最小数量。OKX 净仓 SWAP 与 Binance 单向永续提供只减仓语义。SDK 用于核对传参。下述冻结算法与按步长平尾仓均为本系统选择。
+
+对申请开仓、改单和明确未发的重试，先按每张冻结，再试算拟成交后的权益。逐仓只用本腿保证金和浮盈亏。全仓合并各腿与冻结后的可用余额，另要求可用余额覆盖已有净浮亏。逐仓占用钱包或在途增仓期间划转保证金时也复核资金来源。保留本次使用的各合约有效标记价。
+
+同一合约只允许同向增仓。改单取新旧较大的剩余张数及较差买卖价。按单张增加的权益由低至高试算每个累计成交量，包含已有仓位。买入用最高买价，卖出用最低卖价。卖出冻结按价格上限，全仓试算加回上限冻结与实际开仓费之差。每腿在标记名义额上计算连续分档维持额与预计退出费。用 i128 汇总各腿最小余额，空仓腿不预支未来正收益，有敞口时要求严格大于零。已发且结果未知时保留冻结待对账，确认成交始终入账。
+
+内部限价、市价、改单的 reduce_only 由柜台校验，改单沿用原单值。平仓、条件子单和强平 IOC 可低至一个数量步长，豁免最小名义额，仍检查可减量、价格、步长和单笔上限。
+
+[Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margin-tiers) · [Python 8d8e554](https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/8d8e554faf30b53be91deb69679aba4ee8cdf626/hyperliquid/exchange.py#L261-L295) · [Bybit UTA](https://www.bybit.com/en/help-center/article/Glossary-Unified-Trading-Account) · [Bybit USDT](https://www.bybit.com/en/help-center/article/Futures-Trading-Rules) · [pybit 6ca5c9a](https://github.com/bybit-exchange/pybit/blob/6ca5c9a7afeda8d1af764880de513ef415be2897/pybit/_v5_position.py#L159-L178) · [OKX V5](https://www.okx.com/docs-v5/en/#order-book-trading-trade) · [Trade Kit 7abe885](https://github.com/okx/agent-trade-kit/blob/7abe885ca150cefc4f863f0d4b2240a5629508e9/packages/core/src/tools/contract-trade.ts#L110-L132) · [Binance USDⓈ-M](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade) · [Python 4a34b44](https://github.com/binance/binance-connector-python/blob/4a34b44f75c38919b5f0e01988727b61146e313b/clients/derivatives_trading_usds_futures/src/binance_sdk_derivatives_trading_usds_futures/rest_api/api/trade_api.py#L1488-L1510)
 
 ### 平仓保护
 
@@ -55,6 +107,10 @@
 
 `filled` 是订单累计张数，`fills` 记录各笔合约序号、时点、maker 身份、价量、手续费和本笔已实现盈亏，供审计与历史查询。终态为成交完毕、撤单、拒单或明确未发。没有单独存储剩余量或部分成交布尔值。订单始终带下单或触发它的条件单的 `client_id`，系统单没有。`updated_ns` 取撮合回报时间，没有回报时取 Leader 时钟，对应 Hyperliquid `statusTimestamp`、Bybit `updatedTime`、OKX `uTime`、Binance `T`。`version` 每次用户可见变动递增，`last_log` 用于复核该账户对应的 Raft 位置。`GET /account/{user}` 是受信任的诊断接口，含内部订单依据和在途状态。对用户开放的快照只走私有网关。
 
+### 恢复旧订单标识
+
+WAL 使用按位置编码的 MessagePack，写入沿用当前字段顺序。旧版 14 字段订单和 24 字段通知缺少原始 `client_id` 和 `updated_ns`，只在读取这两种布局时补空 ID 和零时间。按名称编码的快照和归档 JSON 也允许这两个字段缺失。零表示更新时间未知，后续收到新回报时写入真实时间。不能把撤单或改单的请求号当成原始下单号。对已有原始标识的委托，回放、终态和私推保留该值，止损触发的 IOC 沿用条件单的标识。位置编码新增可选字段应放在末尾。
+
 ## 结果日志与恢复
 
 每组一个有界队列和单写任务。每次最多取 64 项，ReadIndex 后读取已应用的基准，在同一份稀疏变更上依序试算。资金、只减仓额度和委托号在批内立即占用。客户端只在校验完成后改动增量，可能发生多处写入的内部操作失败时回退该项变更。提议附带当前任期的 Leader 标识和基准 LogId，任一变化都使旧试算失效。每组最多一个批次在途，等多数派提交并应用才返回。各组可独立并行。
@@ -64,7 +120,7 @@
 受理新单和改单、撤单、明确未发及撮合回报共用同一套订单收尾逻辑。按剩余风险更新冻结，再写活动单或终态并产生通知。待发改单与原单取较大的占用额。每片直接在试算增量里依次处理本片的成交方，最后才移动该合约游标。同片任一方失败时，整项回报输入连同手续费、回执、终态和通知一起回退，保留同一轮试算中此前成功的其他输入。这个回退边界只覆盖本片一次提交的回报块。跨块或跨片中断靠游标和重投收敛。
 
 * `ContractAdmin.GetContract` 提供修订号、开闭时间和回报水位。配置限定每份合约价格上界。`Prices.Watch` 使用共享价格协议，按合约检查递增的 `(epoch, seq)`、非倒退时间、质量、有效期、正指数价与标记价及至少两个来源。空簿需要行情已同步且外部指数有效，柜台不自行填价。失联、过期和降级暂停依价委托与复核，撤单、补资和回报继续处理。成交按撮合价结算。普通跳价只更新内存，改账记录采用的完整报价、参数版本、上币依据与时点。
-* `pending` 保存原始撮合命令和客户端键，改单携带候选参数。`retiring` 允许已发改单晚于撤单请求回报。先提交认领次数和发出时间，再由旁路调用 `OrderEntry.Submit`。按尝试号隔离旧回包。未入撮合队列的暂时失败可重试。断流或回包不明时保留占用，先等新的合约查询和回报水位追平，再以原始编号、时间和内容重投新单或撤单。重复拒绝和过期拒绝不能解冻原单。未知改单禁止盲重投，可撤原单，无法证明终态时保持待核对。明确未发的本地原因 −1、−2、−3 分别为冻结、主动撤回和下币。客户端键与投递尝试号相互独立。
+* `pending` 保存原始撮合命令和客户端键，改单携带候选参数。`retiring` 允许已发改单晚于撤单请求回报。先提交认领次数和发出时间，再由旁路调用 `OrderEntry.Submit`。按尝试号隔离旧回包。未入撮合队列的暂时失败可重试。断流或回包不明时保留占用，先等新的合约查询和回报水位追平，再以原始编号、时间和内容重投新单或撤单。重复订单号拒绝不释放原单。只有连续回报已证明从未受理、未成交且仍待新单确认，才以 StaleOrder 结单一次。已挂单、成交、撤改中或已终态时忽略迟到的过期拒绝。旧版遗留的待确认新单须同时有零成交的过期拒绝回包和已覆盖该序号的本地回报水位，才按原序号补记终态。未知改单禁止盲重投，可撤原单，无法证明终态时保持待核对。明确未发的本地原因 −1、−2、−3、−4 分别为冻结、主动撤回、下币和投递前复核不通过。客户端键与投递尝试号相互独立。
 * 每片一个 [`counter-settle`](settlement/main.rs)，绑定自己的单分区主题、消费组和 `shard`。同一合约的订单、成交和资金费指令共用连续序号。进程只查询本片游标，整条预检后每批最多提交 128 个事件。每片记录所有合约游标，只更新本片用户。写入 Raft 后才同步提交自己的下一位点。重放跳过已提交的序号，缺口停消费。临时不可用有限重试，失败由监督器重启。旧单主题配置省略 `shard` 时仍能分发普通回报，遇到资金费指令会停在原位点。
 * `hot` 复用为[订单终态归档](#订单终态归档)的耐久投递队列，独立归档服务经 Kafka 消费，数据库连续落库水位经 Raft 确认后淘汰。
 * 复用 OpenRaft、分段 raft-log、独立心跳通道和撮合快照采纳方式。各组持久化身份、投票、日志和提交水位。快照含成员、LogId、集群身份及完整状态，以 SHA-256 校验、临时文件同步、原子改名和目录同步发布。有 Learner 时由其遍历账本生成快照。已应用的成员变更若晚于现有快照，即使没有新交易也触发补拍。投票节点在已采纳位置领先于 Raft 公布位置时重试通知。投票副本在后台验证快照位置已应用、成员一致并且 LogId 命中本地 WAL，采纳后才允许清理旧日志。无 Learner 的部署在本地构建。Learner 全部离线时投票和交易继续，WAL 持续增长。节点启动先装载快照，再回放已提交的后缀，缺少必要快照时拒绝启动。

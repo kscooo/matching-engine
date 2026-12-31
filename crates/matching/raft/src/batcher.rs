@@ -42,6 +42,7 @@ type Reply = oneshot::Sender<Result<Executed, Failure>>;
 struct Pending {
     contract_id: ContractId,
     cmd: MatchCommand,
+    risk_revision: u64,
     enqueued_ns: u64,
     reply: Reply,
 }
@@ -87,19 +88,23 @@ impl Writer {
     async fn write(&self, pending: &mut Vec<Pending>) {
         let metrics = &self.outbox.observer.metrics;
         let start_ns = monotonic_ns();
-        let mut batches = BTreeMap::<ContractId, (Vec<MatchCommand>, Vec<Reply>)>::new();
+        let mut batches = BTreeMap::<ContractId, (Vec<MatchCommand>, Vec<Reply>, Vec<u64>)>::new();
         for item in pending.drain(..) {
             if self.expired(&item, start_ns) {
                 let _ = (item.reply).send(Err(metrics.failed(Failure::QueueTimeout)));
                 continue;
             }
-            let (commands, replies) = batches.entry(item.contract_id).or_default();
+            let (commands, replies, revisions) = batches.entry(item.contract_id).or_default();
+            if item.risk_revision != 0 || !revisions.is_empty() {
+                revisions.resize(commands.len(), 0);
+                revisions.push(item.risk_revision);
+            }
             commands.push(item.cmd);
             replies.push(item.reply);
         }
         let timestamp_ns = unix_ns();
         let group_id = self.outbox.observer.group_id;
-        batches.retain(|&contract_id, (_, replies)| {
+        batches.retain(|&contract_id, (_, replies, _)| {
             let trading = trading(&self.contracts, group_id, contract_id, timestamp_ns);
             if !trading {
                 for reply in replies.drain(..) {
@@ -111,19 +116,24 @@ impl Writer {
         if batches.is_empty() {
             return;
         }
-        let count: usize = batches.values().map(|(commands, _)| commands.len()).sum();
+        let count: usize = batches
+            .values()
+            .map(|(commands, _, _)| commands.len())
+            .sum();
         metrics.batch_size.record(count as u64);
         metrics.entries_per_batch.record(batches.len() as u64);
-        let batches = batches
-            .into_iter()
-            .map(|(contract_id, (commands, replies))| {
-                let batch = RaftPayload::Batch {
-                    contract_id,
-                    timestamp_ns,
-                    commands,
-                };
-                (batch, replies)
-            });
+        let batches =
+            batches
+                .into_iter()
+                .map(|(contract_id, (commands, replies, risk_revisions))| {
+                    let batch = RaftPayload::Batch {
+                        contract_id,
+                        timestamp_ns,
+                        commands,
+                        risk_revisions,
+                    };
+                    (batch, replies)
+                });
         let (payloads, replies): (Vec<_>, Vec<_>) = batches.unzip();
         let written = self.raft.client_write_many(payloads, Default::default());
         let mut results = written.await.map(StreamExt::fuse);
@@ -188,13 +198,14 @@ impl CommandBatcher {
         contract_id: ContractId,
         cmd: MatchCommand,
     ) -> Result<Executed, Failure> {
-        self.enqueue(contract_id, cmd)?.await
+        self.enqueue(contract_id, cmd, 0)?.await
     }
 
     pub(crate) fn enqueue(
         &self,
         contract_id: ContractId,
         cmd: MatchCommand,
+        risk_revision: u64,
     ) -> Result<impl Future<Output = Result<Executed, Failure>> + use<>, Failure> {
         let metrics = &self.outbox.observer.metrics;
         let failed = |failure| Err(metrics.failed(failure));
@@ -220,6 +231,7 @@ impl CommandBatcher {
         let item = Pending {
             contract_id,
             cmd,
+            risk_revision,
             enqueued_ns: monotonic_ns(),
             reply,
         };

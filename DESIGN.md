@@ -54,6 +54,8 @@ The leader replicates commands and time. Every replica applies them in commit or
 
 The entry point authenticates and authorizes callers. The counter handles balances, positions, `reduce_only` and unique order IDs per contract. Any hosting node accepts [Submit](./crates/matching/protocol/proto/order_entry.proto) and forwards to the leader. Each stream preserves submission order per contract. Failover may interrupt or reorder execution. Match one reply per request by `request_id`, with up to 8,192 outstanding.
 
+Restrict the order stream to trusted counters. The counter verifies direction and remaining reducible lots and sends `reduce_only` in field 8 on limit and market orders and field 5 on amendments. Matching uses the flag only to waive minimum notional and lower minimum quantity to one step. Amendments inherit the original flag. Legacy commands default to false. Upgrade all matching replicas before enabling new counters so log application remains deterministic. See the [counter](crates/counter/DESIGN.md#opening-checks-and-reduce-only-orders).
+
 The default group queue holds 8,192 commands. Each batch writes one entry per contract. New orders and amends expire after five seconds in the queue. The engine never retries an order automatically.
 
 | Reply | Counter action |

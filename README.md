@@ -25,7 +25,7 @@ The exchange shards accounts by **user** and order books by **contract**. Both u
 
 **Order acceptance, execution and settlement are separate events.** Use the [order receipt](./crates/counter/DESIGN.md#admission-and-reconciliation) to check delivery status and find the report that settled the request.
 
-The current [contract specification](./crates/counter/margin/DESIGN.md) uses whole USDT per BTC and a lot size of 0.001 BTC. The ledger records amounts in micro-USDT and requires 10% initial margin.
+The current [contract specification](./crates/counter/margin/DESIGN.md) uses whole USDT per BTC and a lot size of 0.001 BTC. The ledger records amounts in micro-USDT and defaults to 10× leverage, capped by the first tier. Risk-enabled accounts support [per-contract leverage](./crates/counter/DESIGN.md#leverage).
 
 ## Market data and risk
 

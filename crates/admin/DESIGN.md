@@ -12,6 +12,27 @@ The listing service supplies `ContractRules.funding` through Raft. An existing l
 
 Derive the next period from the monotonic applied book time `GetContract.timestamp_ns`. Before executing a batch, emit one `Funding` for each due T in order. Each takes a contract `seq` at T before fills at T and carries interval seconds, interest and cap for validation. Funding emits no orders, trades or depth updates. On quiet markets the leader checks every 100 ms and commits an empty batch when due. Elections, restored snapshots and repeated empty batches use the same applied time. The legacy `FenceContract` RPC remains available. Counters need no timer RPC. A stop at T skips funding at T and preserves earlier periods.
 
+## Online risk tiers
+
+Use `exchange.v1.ContractAdmin` at the matching server's `admin_addr` for contracts with risk enabled. Before the first edit upgrade every matching replica, event consumer, counter and scanner. Check that every shard has the contract's risk policy and report stream. Retain the startup policy and `leverage.meta` for recovery. A direct downgrade after a new log entry is unsupported.
+
+1. Read `GetContract.revision`. Absent `risk_tiers` means that the counter's startup table still applies at risk revision 0. Read the effective table through the counter's contract-specific account query. Replace all rows with `SetRiskTiers`. This Protobuf JSON example uses micro-USDT.
+
+```json
+{
+  "contractId": 1,
+  "expectedRevision": "42",
+  "tiers": [
+    {"cap": "300000000000", "bps": 500, "maxLeverage": 10},
+    {"cap": "1000000000000000", "bps": 1000, "maxLeverage": 5}
+  ]
+}
+```
+
+2. Supply 1 to 128 rows. Positive inclusive notional caps increase strictly, covering at least 10¹⁵ micro-USDT at the maximum price and quantity. The positive integer `max_leverage` never increases. Maintenance `bps` ranges from 1 to 5000 and never decreases. Starting at zero, add the previous cap times the rate increase divided by 10000 to the previous deduction. Use signed 128-bit intermediates and require exact micro-USDT. Matching and counters share validation. The second deduction above is 15000 USDT.
+3. Tier, trading window and funding edits share the management revision. A zero revision or invalid rows yield `INVALID_ARGUMENT`, an unknown contract yields `NOT_FOUND`, and conflicts or closed contracts yield `FAILED_PRECONDITION`. An identical table accepts a previous positive revision without emitting another event. Read back after a timeout. Restore a previous table by submitting it against the current revision.
+4. Matching advances the book clock, emits any due funding instructions, then emits one sequenced `RiskTiers` with the entire table. Both revisions become the log index. Later scheduling changes advance only the management revision. An identical retry may return a different `log_index`. Use `risk_tiers.revision` from the readback. Each shard independently [rechecks positions and orders](../counter/DESIGN.md#online-tier-changes). The reply confirms matching commit. Check `risk.revision` and report progress on each shard and await terminal events for cancellations.
+
 ## Online interval changes
 
 Use `exchange.v1.ContractAdmin` on the matching server's `admin_addr`. Read the contract's active `rules.funding`, `revision` and `next_funding_ns` via `GetContract`. The last field is the earliest unissued cut T in Unix nanoseconds according to applied book time. It is absent if funding is disabled or no further cut precedes delisting. Read each shard separately for posting progress.

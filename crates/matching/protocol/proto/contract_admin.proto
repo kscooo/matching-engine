@@ -3,9 +3,11 @@ syntax = "proto3";
 package exchange.v1;
 
 import "market_data.proto";
+import "events.proto";
 
 service ContractAdmin {
   rpc ListContract(ListContractRequest) returns (ContractReply);
+  rpc SetRiskTiers(SetRiskTiersRequest) returns (ContractReply);
   rpc SetFundingInterval(SetFundingIntervalRequest) returns (ContractReply);
   rpc DelistContract(ContractRequest) returns (ContractReply);
   rpc GetContract(ContractRequest) returns (ContractInfo);
@@ -16,6 +18,12 @@ message ListContractRequest {
   uint32 contract_id = 1;
   ContractRules rules = 2;
   uint64 expected_revision = 3;
+}
+
+message SetRiskTiersRequest {
+  uint32 contract_id = 1;
+  uint64 expected_revision = 2;
+  repeated RiskTier tiers = 3;
 }
 
 message SetFundingIntervalRequest {
@@ -44,6 +52,7 @@ message ContractInfo {
   uint64 timestamp_ns = 8;
   optional uint64 next_funding_ns = 9;
   optional uint32 pending_interval_secs = 10;
+  RiskTiers risk_tiers = 11;
 }
 
 message ContractReply {

@@ -82,19 +82,29 @@ impl Draft<'_> {
             .filter(|o| !o.forced && a.locked(o.contract_id))
             .map(|o| o.order_id)
             .collect();
+        self.cancel_orders(user, a, orders, FROZEN_BEFORE_SEND)
+    }
+
+    pub(super) fn cancel_orders(
+        &mut self,
+        user: u64,
+        a: &mut Account,
+        orders: Vec<u64>,
+        code: i32,
+    ) -> Result<()> {
         for order_id in orders {
             if let Some(p) = &a.orders[&order_id].pending
                 && !p.amend()
             {
                 if self.policy.is_some()
                     && !p.cancel()
-                    && let Some((key, r)) = self.withdraw_pending(user, p, FROZEN_BEFORE_SEND)?
+                    && let Some((key, r)) = self.withdraw_pending(user, p, code)?
                 {
                     self.changes.values.receipts.insert(key, r);
                     let mut o = a.orders.remove(&order_id).unwrap();
                     a.set_hold(&mut o, 0)?;
                     o.updated_ns = self.now;
-                    let end = End::NotSent(FROZEN_BEFORE_SEND);
+                    let end = End::NotSent(code);
                     self.terminal(user, &mut o, None, end.clone());
                     self.publish(user, a.clone(), Some(&o), None, Some(end));
                     a.version += 1;
@@ -102,7 +112,13 @@ impl Draft<'_> {
                 continue;
             }
             let order = a.orders.get_mut(&order_id).unwrap();
-            order.retiring = order.pending.take();
+            if let Some(p) = order.pending.take() {
+                if let Some((key, r)) = self.withdraw_pending(user, &p, code)? {
+                    self.changes.values.receipts.insert(key, r);
+                } else {
+                    order.retiring = Some(p);
+                }
+            }
             let command = MatchCommand::CancelOrder {
                 order_id,
                 user_id: user,

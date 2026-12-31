@@ -20,7 +20,19 @@ message Event {
     OrderCanceled order_canceled = 7;
     OrderAmended order_amended = 8;
     Funding funding = 9;
+    RiskTiers risk_tiers = 10;
   }
+}
+
+message RiskTier {
+  int64 cap = 1;
+  uint32 bps = 2;
+  uint32 max_leverage = 3;
+}
+
+message RiskTiers {
+  uint64 revision = 1;
+  repeated RiskTier tiers = 2;
 }
 
 message Funding {
@@ -93,6 +105,7 @@ enum RejectReason {
   REJECT_REASON_OPEN_ORDER_LIMIT_EXCEEDED = 13;
   REJECT_REASON_CONTRACT_DELISTED = 14;
   REJECT_REASON_CONTRACT_NOT_OPEN = 15;
+  REJECT_REASON_STALE_RISK = 16;
 }
 
 enum CancelReason {

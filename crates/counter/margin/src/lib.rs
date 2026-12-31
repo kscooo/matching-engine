@@ -9,14 +9,62 @@ pub const MAX_LOTS: u64 = 1_000_000;
 pub const VERSION: u32 = 1;
 pub const MAKER_BPS: u32 = 2;
 pub const TAKER_BPS: u32 = 5;
-pub const INITIAL_BPS: u32 = 1000;
+pub const DEFAULT_LEVERAGE: u32 = 10;
+
+fn default_leverage() -> u32 {
+    DEFAULT_LEVERAGE
+}
+
+fn is_default_leverage(value: &u32) -> bool {
+    *value == DEFAULT_LEVERAGE
+}
+
 pub type Table = BTreeMap<u32, Rules>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskTier {
+    pub cap: i64,
+    pub bps: u32,
+    pub max_leverage: u32,
+}
+
+pub fn compile_tiers(input: &[RiskTier]) -> Result<Vec<Tier>> {
+    ensure!((1..=128).contains(&input.len()), "invalid tier count");
+    let mut tiers = Vec::with_capacity(input.len());
+    let (mut cap, mut bps, mut deduction) = (0i64, 0u32, 0i128);
+    for item in input {
+        ensure!(item.bps > 0 && item.bps >= bps, "invalid maintenance rate");
+        deduction += i128::from(cap) * i128::from(item.bps - bps);
+        ensure!(deduction % 10000 == 0, "fractional tier deduction");
+        cap = item.cap;
+        bps = item.bps;
+        tiers.push(Tier {
+            cap,
+            bps,
+            max_leverage: item.max_leverage,
+            deduction: (deduction / 10000).try_into()?,
+        });
+    }
+    let rules = Rules {
+        tiers,
+        ..Rules::default()
+    };
+    rules.validate()?;
+    Ok(rules.tiers)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tier {
     pub cap: i64,
     pub bps: u32,
     pub deduction: i64,
+    #[serde(
+        default = "default_leverage",
+        skip_serializing_if = "is_default_leverage"
+    )]
+    pub max_leverage: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,11 +84,13 @@ impl Default for Rules {
         Self {
             tiers: vec![
                 Tier {
+                    max_leverage: DEFAULT_LEVERAGE,
                     cap: 300_000_000_000,
                     bps: 500,
                     deduction: 0,
                 },
                 Tier {
+                    max_leverage: DEFAULT_LEVERAGE,
                     cap: MAX_PRICE * SCALE * MAX_LOTS as i64,
                     bps: 1000,
                     deduction: 15_000_000_000,
@@ -68,8 +118,8 @@ pub fn charge(n: i64, bps: u32) -> i64 {
     ((i128::from(n) * i128::from(bps) + 9999) / 10000) as i64
 }
 
-pub fn initial(n: i64) -> i64 {
-    charge(n, INITIAL_BPS)
+pub fn initial(n: i64, leverage: u32) -> i64 {
+    (n as u64).div_ceil(u64::from(leverage)) as i64
 }
 
 pub fn pnl(cost: i64, lots: i64, mark: i64) -> Result<i64> {
@@ -93,6 +143,7 @@ impl Rules {
             "invalid maintenance"
         );
         let mut prior = Tier {
+            max_leverage: u32::MAX,
             cap: 0,
             bps: 0,
             deduction: 0,
@@ -100,6 +151,7 @@ impl Rules {
         for &tier in &self.tiers {
             ensure!(
                 tier.cap > prior.cap
+                    && (1..=prior.max_leverage).contains(&tier.max_leverage)
                     && tier.bps >= prior.bps
                     && tier.bps <= 5000
                     && tier.deduction >= prior.deduction,

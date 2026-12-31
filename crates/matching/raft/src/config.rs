@@ -21,6 +21,8 @@ pub enum RaftPayload {
         contract_id: ContractId,
         timestamp_ns: u64,
         commands: Vec<MatchCommand>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risk_revisions: Vec<u64>,
     },
     AdvanceWatermark {
         confirmed_log_index: u64,
@@ -46,6 +48,12 @@ pub enum RaftPayload {
         expected_revision: u64,
         after_ns: u64,
         interval_secs: u32,
+        timestamp_ns: u64,
+    },
+    SetRiskTiers {
+        contract_id: ContractId,
+        expected_revision: u64,
+        tiers: Vec<match_core::RiskTier>,
         timestamp_ns: u64,
     },
 }

@@ -111,7 +111,7 @@ impl Draft<'_> {
         })
     }
 
-    pub(super) fn before_report(&mut self, event: MatchEvent) -> Result<Option<Output>> {
+    pub(super) fn before_report(&mut self, event: &MatchEvent) -> Result<Option<Output>> {
         let id = event.contract_id;
         let Some(m) = self.markets.get(&id).filter(|m| m.clearing) else {
             ensure!(
@@ -246,7 +246,7 @@ impl Draft<'_> {
             let marker = self.cursor(id).filter(|e| e.timestamp_ns == cut.time_ns);
             let Some(Funding {
                 next_interval_secs, ..
-            }) = marker.map(|e| e.kind)
+            }) = marker.map(|e| &e.kind)
             else {
                 bail!("missing committed funding instruction");
             };
@@ -283,6 +283,7 @@ impl Draft<'_> {
                 || cut.delist
                     && (a.orders.values().any(|o| o.contract_id == id)
                         || a.risk.isolated.contains(&id)
+                        || a.risk.leverage.contains_key(&id)
                         || a.locks.contains_key(&id))
         };
         let users: std::collections::BTreeSet<_> = self
@@ -328,6 +329,7 @@ impl Draft<'_> {
                 notice.time_ns = Some(cut.time_ns);
                 notice.price = Some(s.price);
             } else {
+                a.risk.leverage.remove(&id);
                 let isolated = a.risk.isolated.remove(&id);
                 a.locks.remove(&id);
                 let last_cross = !isolated

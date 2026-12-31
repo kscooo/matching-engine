@@ -162,6 +162,7 @@ impl MatchStateMachine {
                         contract_id,
                         timestamp_ns,
                         commands: Vec::new(),
+                        risk_revisions: Vec::new(),
                     });
                 }
             }
@@ -192,6 +193,12 @@ impl MatchStateMachine {
             timestamp_ns: state.timestamp_ns,
             next_funding_ns: state.next_funding(),
             pending_interval_secs: state.pending_interval_secs,
+            risk_tiers: state.risk_tiers.as_ref().map(|(revision, tiers)| {
+                match_api::proto::RiskTiers {
+                    revision: *revision,
+                    tiers: tiers.clone().encode(),
+                }
+            }),
         })
     }
 
@@ -308,7 +315,7 @@ impl MatchStateMachine {
         if !feeds.fills.is_empty() {
             let fills = events.iter();
             let fills = fills.filter(|e| matches!(e.kind, EventKind::TradeExecuted { .. }));
-            feeds.fills.publish(fills.copied().collect(), limit);
+            feeds.fills.publish(fills.cloned().collect(), limit);
         }
         let reports = !events.is_empty() && self.role != NodeRole::MarketDataLearner;
         let batch = reports.then(|| DownstreamBatch {
@@ -375,7 +382,11 @@ impl MatchStateMachine {
                 contract_id,
                 timestamp_ns,
                 commands,
+                risk_revisions,
             }) => {
+                if !risk_revisions.is_empty() && risk_revisions.len() != commands.len() {
+                    return Err(invalid("invalid risk revisions"));
+                }
                 let version = inner.activation.version;
                 let count = commands.len() as u64;
                 self.observer.metrics.commands_executed.add(count);
@@ -383,11 +394,12 @@ impl MatchStateMachine {
                     if commands.is_empty() {
                         return vec![respond(book, index, Ok(0))];
                     }
-                    let run = |cmd| {
-                        let result = book.execute(cmd, version);
+                    let run = |(i, cmd)| {
+                        let revision = risk_revisions.get(i).copied().unwrap_or_default();
+                        let result = book.execute_checked(cmd, version, revision);
                         respond(book, index, result)
                     };
-                    commands.into_iter().map(run).collect()
+                    commands.into_iter().enumerate().map(run).collect()
                 };
                 (responses, batch) =
                     self.execute(inner, index, contract_id, timestamp_ns, false, run)?;
@@ -417,6 +429,35 @@ impl MatchStateMachine {
                     responses.push(respond(book, index, Ok(0)));
                 }
                 self.publish_contracts(inner);
+            }
+            EntryPayload::Normal(RaftPayload::SetRiskTiers {
+                contract_id,
+                expected_revision,
+                tiers,
+                timestamp_ns,
+            }) => {
+                if let Some(book) = inner.books.get(&contract_id)
+                    && !book.state.delisted
+                    && book.state.timestamp_ns.max(timestamp_ns) < book.state.rules.window().end
+                    && (1..=book.state.revision).contains(&expected_revision)
+                    && match_core::compile_tiers(&tiers).is_ok()
+                {
+                    if book
+                        .state
+                        .risk_tiers
+                        .as_ref()
+                        .is_some_and(|(_, old)| *old == tiers)
+                    {
+                        responses.push(respond(book, index, Ok(0)));
+                    } else if book.state.revision == expected_revision {
+                        let run = |book: &mut OrderBook| {
+                            book.state.set_risk_tiers(index, tiers);
+                            vec![respond(book, index, Ok(0))]
+                        };
+                        (responses, batch) =
+                            self.execute(inner, index, contract_id, timestamp_ns, false, run)?;
+                    }
+                }
             }
             EntryPayload::Normal(RaftPayload::SetFundingInterval {
                 contract_id,

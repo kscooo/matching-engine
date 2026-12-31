@@ -112,8 +112,10 @@ pub struct BookState {
     recent: BTreeMap<u64, Arc<RoaringTreemap>>,
     #[serde(default)]
     pub delisting: Option<(u64, u64)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub pending_interval_secs: Option<u32>,
+    #[serde(default)]
+    pub risk_tiers: Option<(u64, Vec<RiskTier>)>,
     #[serde(skip)]
     pub events: Vec<MatchEvent>,
     #[serde(skip)]
@@ -123,6 +125,9 @@ pub struct BookState {
 impl BookState {
     pub fn valid(&self) -> bool {
         self.rules.valid()
+            && self.risk_tiers.as_ref().is_none_or(|(revision, tiers)| {
+                *revision > 0 && *revision <= self.revision && compile_tiers(tiers).is_ok()
+            })
             && self.next_seq.min(self.next_update_seq) > 0
             && self.pending_interval_secs.is_none_or(|secs| {
                 self.rules
@@ -195,6 +200,16 @@ impl BookState {
         self.pending_interval_secs = pending;
         self.revision = index;
         true
+    }
+
+    pub fn risk_revision(&self) -> u64 {
+        self.risk_tiers.as_ref().map_or(0, |(rev, _)| *rev)
+    }
+
+    pub fn set_risk_tiers(&mut self, revision: u64, tiers: Vec<RiskTier>) {
+        self.revision = revision;
+        self.risk_tiers = Some((revision, tiers.clone()));
+        self.emit(EventKind::RiskTiers { revision, tiers });
     }
 
     pub fn advance_time(&mut self, timestamp_ns: u64, delist: bool) {
@@ -301,6 +316,7 @@ impl OrderBook {
                 delisted: false,
                 delisting: None,
                 pending_interval_secs: None,
+                risk_tiers: None,
                 next_seq: 1,
                 next_update_seq: 1,
                 timestamp_ns: 0,
@@ -381,11 +397,20 @@ impl OrderBook {
     }
 
     pub fn execute(&mut self, cmd: MatchCommand, version: u32) -> Result<u32, RejectReason> {
+        self.execute_checked(cmd, version, 0)
+    }
+
+    pub fn execute_checked(
+        &mut self,
+        cmd: MatchCommand,
+        version: u32,
+        risk_revision: u64,
+    ) -> Result<u32, RejectReason> {
         assert!(
             RULE_VERSIONS.contains(&version),
             "unsupported matching rules"
         );
-        let result = self.try_execute(cmd);
+        let result = self.try_execute(cmd, risk_revision);
         if let Err(reason) = result {
             let (MatchCommand::PlaceLimit {
                 order_id, user_id, ..
@@ -406,13 +431,18 @@ impl OrderBook {
         result
     }
 
-    fn try_execute(&mut self, cmd: MatchCommand) -> Result<u32, RejectReason> {
+    fn try_execute(&mut self, cmd: MatchCommand, risk_revision: u64) -> Result<u32, RejectReason> {
         if self.state.delisted {
             return Err(RejectReason::ContractDelisted);
         }
         if !(self.state.rules.window()).contains(&self.state.timestamp_ns) {
             return Err(RejectReason::ContractNotOpen);
         }
+        let check = |state: &BookState, reduce_only: bool| {
+            (reduce_only || risk_revision == state.risk_revision())
+                .then_some(())
+                .ok_or(RejectReason::StaleRisk)
+        };
         let order = match cmd {
             MatchCommand::CancelOrder { order_id, user_id } => {
                 let slot = self.owned(order_id, user_id)?;
@@ -423,9 +453,11 @@ impl OrderBook {
                 user_id,
                 price,
                 qty,
+                reduce_only,
             } => {
                 let slot = self.owned(order_id, user_id)?;
-                return self.amend(slot, price, qty);
+                check(&self.state, reduce_only)?;
+                return self.amend(slot, price, qty, reduce_only);
             }
             MatchCommand::PlaceLimit {
                 order_id,
@@ -435,9 +467,11 @@ impl OrderBook {
                 qty,
                 tif,
                 timestamp_ns,
+                reduce_only,
             } => {
                 self.record(order_id, timestamp_ns)?;
-                self.state.rules.check_limit(price, qty)?;
+                check(&self.state, reduce_only)?;
+                self.state.rules.check_limit(price, qty, reduce_only)?;
                 Order {
                     order_id,
                     user_id,
@@ -457,13 +491,15 @@ impl OrderBook {
                 slippage_bps,
                 price_limit,
                 timestamp_ns,
+                reduce_only,
             } => {
                 self.record(order_id, timestamp_ns)?;
+                check(&self.state, reduce_only)?;
                 Order {
                     order_id,
                     user_id,
                     side,
-                    price: self.guard_price(side, qty, slippage_bps, price_limit)?,
+                    price: self.guard_price(side, qty, slippage_bps, price_limit, reduce_only)?,
                     qty,
                     remaining: qty,
                     tif: TimeInForce::Ioc,
@@ -485,16 +521,17 @@ impl OrderBook {
         qty: Qty,
         slippage_bps: u32,
         price_limit: Option<Price>,
+        reduce_only: bool,
     ) -> Result<Price, RejectReason> {
         let rules = &self.state.rules;
-        rules.check_qty(qty, rules.max_market_qty)?;
+        rules.check_qty(qty, rules.max_market_qty, reduce_only)?;
         if slippage_bps > rules.max_slippage_bps {
             return Err(RejectReason::InvalidSlippage);
         }
         price_limit.map_or(Ok(()), |price| rules.check_price(price))?;
         let best = self.best(side.opposite());
         let best = best.ok_or(RejectReason::NoCounterpartyLiquidity)?;
-        rules.check_notional(best, qty)?;
+        rules.check_notional(best, qty, reduce_only)?;
         let (best, bps) = (best as u128, u128::from(slippage_bps));
         let tick = rules.tick_size as u128;
         Ok(match side {
@@ -635,13 +672,19 @@ impl OrderBook {
         0
     }
 
-    fn amend(&mut self, slot: u32, price: Price, qty: Qty) -> Result<u32, RejectReason> {
+    fn amend(
+        &mut self,
+        slot: u32,
+        price: Price,
+        qty: Qty,
+        reduce_only: bool,
+    ) -> Result<u32, RejectReason> {
         let old = self.nodes[slot as usize].order;
         let filled = old.qty - old.remaining;
         if qty <= filled {
             return Ok(self.cancel(slot));
         }
-        self.state.rules.check_limit(price, qty)?;
+        self.state.rules.check_limit(price, qty, reduce_only)?;
         let remaining = qty - filled;
         let mut order = Order {
             price,

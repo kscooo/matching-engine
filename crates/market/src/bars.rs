@@ -46,7 +46,7 @@ pub struct Trade {
 }
 
 impl Trade {
-    pub fn from_event(e: MatchEvent) -> Result<Option<Self>> {
+    pub fn from_event(e: &MatchEvent) -> Result<Option<Self>> {
         if let EventKind::TradeExecuted {
             taker_side,
             price,

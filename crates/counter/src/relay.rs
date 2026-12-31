@@ -28,7 +28,11 @@ pub(super) fn channels(urls: &[String]) -> Result<Vec<Channel>> {
         .collect()
 }
 
-pub fn watch(config: Arc<Config>, markets: Arc<RwLock<Markets>>) -> Result<()> {
+pub fn watch(
+    config: Arc<Config>,
+    markets: Arc<RwLock<Markets>>,
+    groups: &[Arc<Group>],
+) -> Result<()> {
     let admin = channels(&config.admin)?;
     for url in &config.prices {
         Endpoint::from_shared(url.clone())?;
@@ -58,6 +62,7 @@ pub fn watch(config: Arc<Config>, markets: Arc<RwLock<Markets>>) -> Result<()> {
                     if let Some(rules) = info.rules {
                         let listing = Listing {
                             revision: info.revision,
+                            risk_revision: info.risk_tiers.as_ref().map_or(0, |v| v.revision),
                             open_at_ns: rules.open_at_ns,
                             close_at_ns: rules.close_at_ns,
                             delisted,
@@ -77,9 +82,23 @@ pub fn watch(config: Arc<Config>, markets: Arc<RwLock<Markets>>) -> Result<()> {
         });
         let mut prices = crate::prices::follow(&config.prices, contract_id, wait);
         let store = markets.clone();
+        let voters = if config.risk.is_some() && config.voters.contains(&config.node) {
+            groups.to_vec()
+        } else {
+            vec![]
+        };
         tokio::spawn(async move {
             while prices.changed().await.is_ok() {
-                store.write().entry(contract_id).or_default().price = *prices.borrow_and_update();
+                let sample = *prices.borrow_and_update();
+                store.write().entry(contract_id).or_default().price = sample;
+                if let Some(p) = sample
+                    && let Some(value) = p.risk_mark(now(), wait)
+                    && value <= ceiling
+                {
+                    for g in &voters {
+                        g.trigger(p, value);
+                    }
+                }
             }
             store.write().entry(contract_id).or_default().price = None;
         });
@@ -87,10 +106,17 @@ pub fn watch(config: Arc<Config>, markets: Arc<RwLock<Markets>>) -> Result<()> {
     Ok(())
 }
 
-async fn submit(channel: Channel, key: Key, item: Pending, contract_id: u32) -> Delivery {
+async fn submit(
+    channel: Channel,
+    key: Key,
+    item: Pending,
+    contract_id: u32,
+    risk_revision: u64,
+) -> Delivery {
     let mut client = OrderEntryClient::new(channel);
     let request = OrderRequest {
         request_id: key.1,
+        risk_revision,
         contract_id,
         command: item.command.encode(),
     };
@@ -124,15 +150,20 @@ async fn submit(channel: Channel, key: Key, item: Pending, contract_id: u32) -> 
 }
 
 async fn deliver(group: Arc<Group>, channel: Channel, key: Key, attempt: u64) {
-    let Ok(Ok(Output::Send(item, id))) = group.submit(Input::Claim { key, attempt }).await else {
+    let Ok(Ok(Output::Send(item, id, revision))) =
+        group.submit(Input::Claim { key, attempt }).await
+    else {
         return;
     };
     if group.raft.as_leader().is_err() {
         return;
     }
-    let outcome = timeout(Duration::from_secs(2), submit(channel, key, item, id))
-        .await
-        .unwrap_or(Delivery::Unknown);
+    let outcome = timeout(
+        Duration::from_secs(2),
+        submit(channel, key, item, id, revision),
+    )
+    .await
+    .unwrap_or(Delivery::Unknown);
     let _ = group
         .submit(Input::Reply {
             key,
@@ -160,6 +191,16 @@ async fn orders(group: Arc<Group>, targets: Vec<Channel>) {
                 let eligible = match receipt.delivery {
                     Delivery::Queued => true,
                     Delivery::Retry(_) => age > 250_000_000,
+                    Delivery::Executed(e)
+                        if e.reject_reason == Some(match_core::RejectReason::StaleOrder) =>
+                    {
+                        receipt.settled_seq.is_none()
+                            && receipt
+                                .order_id
+                                .and_then(|id| state.users[&key.0].orders.get(&id))
+                                .and_then(|o| state.reports.get(&o.contract_id))
+                                .is_some_and(|last| last.seq >= e.last_seq)
+                    }
                     Delivery::Unknown | Delivery::Sending if age > 2_000_000_000 => receipt
                         .order_id
                         .and_then(|id| state.users[&key.0].orders.get(&id))

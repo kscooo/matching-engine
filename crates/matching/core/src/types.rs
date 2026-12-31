@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const FIRST_RULE_VERSION: u32 = 1;
 pub const RULE_VERSIONS: RangeInclusive<u32> = FIRST_RULE_VERSION..=FIRST_RULE_VERSION;
 
+pub use counter_margin::{RiskTier, compile_tiers};
+
 pub type ContractId = u32;
 pub type OrderId = u64;
 pub type UserId = u64;
@@ -68,6 +70,7 @@ pub enum RejectReason {
     OpenOrderLimitExceeded,
     ContractDelisted,
     ContractNotOpen,
+    StaleRisk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,20 +184,40 @@ impl ContractRules {
         valid.then_some(()).ok_or(RejectReason::InvalidPrice)
     }
 
-    pub(crate) fn check_qty(&self, qty: Qty, max: Qty) -> Result<(), RejectReason> {
-        let valid = (self.min_qty..=max).contains(&qty) && qty.is_multiple_of(self.qty_step);
+    pub(crate) fn check_qty(
+        &self,
+        qty: Qty,
+        max: Qty,
+        reduce_only: bool,
+    ) -> Result<(), RejectReason> {
+        let min = if reduce_only {
+            self.qty_step
+        } else {
+            self.min_qty
+        };
+        let valid = (min..=max).contains(&qty) && qty.is_multiple_of(self.qty_step);
         valid.then_some(()).ok_or(RejectReason::InvalidQty)
     }
 
-    pub(crate) fn check_notional(&self, price: Price, qty: Qty) -> Result<(), RejectReason> {
-        let valid = price as u128 * u128::from(qty) >= self.min_notional;
+    pub(crate) fn check_notional(
+        &self,
+        price: Price,
+        qty: Qty,
+        reduce_only: bool,
+    ) -> Result<(), RejectReason> {
+        let valid = reduce_only || price as u128 * u128::from(qty) >= self.min_notional;
         valid.then_some(()).ok_or(RejectReason::NotionalTooSmall)
     }
 
-    pub(crate) fn check_limit(&self, price: Price, qty: Qty) -> Result<(), RejectReason> {
+    pub(crate) fn check_limit(
+        &self,
+        price: Price,
+        qty: Qty,
+        reduce_only: bool,
+    ) -> Result<(), RejectReason> {
         self.check_price(price)?;
-        self.check_qty(qty, self.max_limit_qty)?;
-        self.check_notional(price, qty)
+        self.check_qty(qty, self.max_limit_qty, reduce_only)?;
+        self.check_notional(price, qty, reduce_only)
     }
 }
 
@@ -209,6 +232,8 @@ pub enum MatchCommand {
         qty: Qty,
         tif: TimeInForce,
         timestamp_ns: u64,
+        #[serde(default)]
+        reduce_only: bool,
     },
     PlaceMarket {
         order_id: OrderId,
@@ -218,6 +243,8 @@ pub enum MatchCommand {
         slippage_bps: u32,
         price_limit: Option<Price>,
         timestamp_ns: u64,
+        #[serde(default)]
+        reduce_only: bool,
     },
     CancelOrder {
         order_id: OrderId,
@@ -228,10 +255,12 @@ pub enum MatchCommand {
         user_id: UserId,
         price: Price,
         qty: Qty,
+        #[serde(default)]
+        reduce_only: bool,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchEvent {
     pub contract_id: ContractId,
     pub seq: u64,
@@ -239,7 +268,7 @@ pub struct MatchEvent {
     pub kind: EventKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     Funding {
         interval_secs: u32,
@@ -282,6 +311,10 @@ pub enum EventKind {
         price: Price,
         qty: Qty,
         remaining: Qty,
+    },
+    RiskTiers {
+        revision: u64,
+        tiers: Vec<RiskTier>,
     },
 }
 

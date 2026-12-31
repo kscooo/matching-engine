@@ -57,7 +57,7 @@ pub struct Config {
 }
 
 impl Config {
-    fn storage_identity(&self, shard: Shard) -> String {
+    fn risk_identity(&self, shard: Shard, legacy: Option<&counter_margin::Table>) -> String {
         let members: Vec<_> = self.peers.keys().collect();
         let topology = (
             "counter-v1",
@@ -75,7 +75,7 @@ impl Config {
                     "risk-v1",
                     &p.queue.topic,
                     p.version,
-                    &p.rules,
+                    legacy.unwrap_or(&p.rules),
                     p.fund,
                     p.red_line,
                     p.band_bps,
@@ -87,7 +87,14 @@ impl Config {
     }
 
     fn identity(&self, shard: Shard) -> String {
-        let base = self.storage_identity(shard);
+        let mut base = self.risk_identity(shard, None);
+        if self.risk.is_some() {
+            base.push_str("-risk-tiers-v1");
+        }
+        self.clearing_identity(base)
+    }
+
+    fn clearing_identity(&self, base: String) -> String {
         let mut bytes = base.as_bytes().to_vec();
         if let Some(cfg) = &self.clearing {
             bytes.extend(
@@ -162,12 +169,39 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
     );
     let markets: Arc<RwLock<Markets>> = Default::default();
     let mut groups = vec![];
+    let legacy = config.risk.as_ref().map(|policy| {
+        let mut rules = policy.rules.clone();
+        for tier in rules.values_mut().flat_map(|r| &mut r.tiers) {
+            tier.max_leverage = counter_margin::DEFAULT_LEVERAGE;
+        }
+        rules
+    });
     for shard in 0..config.shards {
         let identity = config.identity(shard);
         let dir = config.dir.join(format!("shard-{shard}"));
-        let storage = config.storage_identity(shard);
+        let storage = config.risk_identity(shard, legacy.as_ref());
+        if let Some(p) = &config.risk
+            && dir.join("group.meta").try_exists()?
+            && !dir.join("leverage.meta").try_exists()?
+        {
+            ensure!(
+                p.rules
+                    .values()
+                    .all(|r| r.tiers[0].max_leverage >= counter_margin::DEFAULT_LEVERAGE),
+                "legacy positions require the original default leverage"
+            );
+        }
         let mut log = wal::LogStore::open(&dir, &(node, &storage))?;
-        wal::pin_clearing(&dir, config.clearing.as_ref().map(|_| identity.as_str()))?;
+        let clearing = config
+            .clearing
+            .as_ref()
+            .map(|_| config.clearing_identity(storage.clone()));
+        let leverage = config
+            .risk
+            .as_ref()
+            .map(|_| config.risk_identity(shard, None));
+        wal::pin_policy(&dir, "clearing", clearing.as_deref())?;
+        wal::pin_policy(&dir, "leverage", leverage.as_deref())?;
         let adopt = voter && config.peers.len() > config.voters.len();
         let sm = Machine::load(dir.join("snapshot.bin"), storage, adopt)?;
         let purged = log.get_log_state().await?.last_purged_log_id;
@@ -243,7 +277,7 @@ pub async fn run(config: Config, bootstrap: bool) -> Result<()> {
         tokio::spawn(supervise(config.clone(), group.clone()));
         groups.push(group);
     }
-    relay::watch(config.clone(), markets)?;
+    relay::watch(config.clone(), markets, &groups)?;
     if voter && let Some(cfg) = &config.clearing {
         clearing::start(cfg.clone(), groups.clone());
     }

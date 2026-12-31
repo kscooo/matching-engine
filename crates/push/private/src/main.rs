@@ -206,6 +206,7 @@ fn authenticate(app: &App, headers: &HeaderMap) -> Result<u64, StatusCode> {
 #[derive(Deserialize)]
 struct Read {
     client_id: Option<u64>,
+    contract_id: Option<u32>,
 }
 
 async fn account(
@@ -217,6 +218,9 @@ async fn account(
     let shard = user % u64::from(app.config.shards);
     for addr in &app.config.peers {
         let mut url = format!("http://{addr}/account/{user}?consistent=true&shard={shard}");
+        if let Some(id) = read.contract_id {
+            url.push_str(&format!("&contract_id={id}"));
+        }
         if let Some(id) = read.client_id {
             if !(1..1 << 63).contains(&id) {
                 return Err(StatusCode::BAD_REQUEST);
@@ -226,6 +230,9 @@ async fn account(
         let Ok(r) = app.http.get(url).timeout(LIMIT).send().await else {
             continue;
         };
+        if r.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
         if !r.status().is_success() {
             continue;
         }

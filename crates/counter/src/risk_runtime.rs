@@ -270,8 +270,8 @@ fn refresh(g: &Group, updates: &mut Updates) -> Result<(u64, Vec<Proposal>)> {
             }
         }
     }
+    let inner = g.sm.inner.read();
     {
-        let inner = g.sm.inner.read();
         let applied = inner.applied.map_or(0, |l| l.index);
         if reload || applied != next {
             m.index = Index::default();
@@ -286,13 +286,19 @@ fn refresh(g: &Group, updates: &mut Updates) -> Result<(u64, Vec<Proposal>)> {
         }
         m.applied = applied;
     }
+    let table = inner.state.risk.override_table(&policy.rules).cloned();
+    drop(inner);
     let marks = live(&g.markets.read(), now(), g.ttl);
     for (&id, mark) in &marks {
         if m.marks.get(&id).is_none_or(|old| old.value != mark.value) {
             m.index.moved(id, mark.value);
         }
     }
-    let plans = m.index.scan(&policy.rules, policy.version, &marks)?;
+    let plans = m.index.scan(
+        table.as_deref().unwrap_or(&policy.rules),
+        policy.version,
+        &marks,
+    )?;
     m.marks = marks;
     Ok((m.applied, plans))
 }
@@ -455,10 +461,9 @@ async fn relay(producer: FutureProducer, g: Arc<Group>, client: Client) {
             continue;
         }
         sent.retain(|_, when| when.elapsed() < Duration::from_secs(5));
-        let marks = live(&g.markets.read(), now(), g.ttl);
-        let (batches, triggers) = {
+        let batches = {
             let inner = g.sm.inner.read();
-            let batches = inner
+            inner
                 .batches
                 .iter()
                 .filter_map(|id| {
@@ -471,23 +476,8 @@ async fn relay(producer: FutureProducer, g: Arc<Group>, client: Client) {
                     }
                     Some(b.clone())
                 })
-                .collect::<Vec<_>>();
-            let mut triggers = vec![];
-            for &user in &inner.stops {
-                for (&key, c) in &inner.state.users[&user].risk.conditions {
-                    if marks
-                        .get(&c.contract_id)
-                        .is_some_and(|m| c.triggered(m.value))
-                    {
-                        triggers.push(Command::Trigger(user, key));
-                    }
-                }
-            }
-            (batches, triggers)
+                .collect::<Vec<_>>()
         };
-        for trigger in triggers {
-            let _ = g.submit(Input::Risk(trigger)).await;
-        }
         stream::iter(
             batches
                 .into_iter()

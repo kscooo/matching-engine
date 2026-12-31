@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+counter-margin = { path = "../../counter/margin" }
 roaring.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

@@ -47,7 +47,7 @@ pub type Feed = broadcast::Sender<Arc<(u64, Notice)>>;
 pub struct Inner {
     pub applied: Option<LogId>,
     pub state: State,
-    pub stops: BTreeSet<u64>,
+    stops: BTreeSet<(u32, u64, u64)>,
     pub batches: BTreeSet<u64>,
     pub feeds: BTreeMap<u64, Feed>,
     pub pending: BTreeSet<(u64, u64)>,
@@ -65,17 +65,21 @@ impl Inner {
             }
         }
         for (&user, account) in &delta.users {
-            if account.risk.conditions.is_empty() {
-                self.stops.remove(&user);
-            } else {
-                self.stops.insert(user);
-            }
-
             if let Some(old) = self.state.users.get(&user) {
+                for (&key, c) in &old.risk.conditions {
+                    self.stops.remove(&(c.contract_id, user, key));
+                }
                 for p in old.orders.values().filter_map(|o| o.pending.as_ref()) {
                     self.pending.remove(&(user, p.client_id));
                 }
             }
+            self.stops.extend(
+                account
+                    .risk
+                    .conditions
+                    .iter()
+                    .map(|(&key, c)| (c.contract_id, user, key)),
+            );
             self.pending.extend(
                 account
                     .orders
@@ -403,7 +407,30 @@ impl Group {
         group
     }
 
-    pub async fn submit(&self, input: Input) -> Result<Answer> {
+    pub fn trigger(&self, price: crate::prices::Price, value: i64) {
+        if self.raft.as_leader().is_err() {
+            return;
+        }
+        let inner = self.sm.inner.read();
+        let id = price.contract_id;
+        for &(_, user, key) in inner.stops.range((id, 0, 0)..=(id, u64::MAX, u64::MAX)) {
+            let c = &inner.state.users[&user].risk.conditions[&key];
+            if c.triggered(value)
+                && self
+                    .enqueue(Input::Risk(Command::Trigger(user, key, price)))
+                    .is_err()
+            {
+                tracing::warn!(
+                    shard = self.shard,
+                    contract = id,
+                    "condition queue unavailable"
+                );
+                return;
+            }
+        }
+    }
+
+    fn enqueue(&self, input: Input) -> Result<oneshot::Receiver<Option<Answer>>> {
         let (tx, rx) = oneshot::channel();
         self.raft
             .as_leader()
@@ -411,7 +438,11 @@ impl Group {
         self.queue
             .try_send((input, tx))
             .map_err(|_| anyhow::anyhow!("busy"))?;
-        timeout(Duration::from_secs(5), rx)
+        Ok(rx)
+    }
+
+    pub async fn submit(&self, input: Input) -> Result<Answer> {
+        timeout(Duration::from_secs(5), self.enqueue(input)?)
             .await??
             .context("retry with same client_id")
     }

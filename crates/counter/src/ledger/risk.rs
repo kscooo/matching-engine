@@ -85,6 +85,8 @@ pub struct Controls {
     pub conditions: BTreeMap<u64, Condition>,
     pub warnings: BTreeSet<u32>,
     pub adl: BTreeMap<u32, u8>,
+    #[serde(default)]
+    pub leverage: BTreeMap<u32, u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,10 +127,43 @@ pub struct Results {
     pub confirmed: BTreeMap<String, Ack>,
     #[serde(default)]
     pub deficit: Option<i64>,
+    #[serde(default)]
+    pub tiers: BTreeMap<u32, Schedule>,
+    #[serde(skip)]
+    pub(crate) effective: std::sync::OnceLock<std::sync::Arc<Table>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Schedule {
+    pub revision: u64,
+    pub tiers: Vec<counter_margin::Tier>,
 }
 
 impl Results {
+    pub fn table<'a>(&'a self, base: &'a Table) -> &'a Table {
+        self.override_table(base).map_or(base, |v| v.as_ref())
+    }
+
+    pub fn override_table(&self, base: &Table) -> Option<&std::sync::Arc<Table>> {
+        if self.tiers.is_empty() {
+            return None;
+        }
+        Some(self.effective.get_or_init(|| {
+            let mut table = base.clone();
+            for (id, change) in &self.tiers {
+                let rules = table.get_mut(id).unwrap();
+                rules.tiers.clone_from(&change.tiers);
+                rules.fixed_mm = None;
+            }
+            std::sync::Arc::new(table)
+        }))
+    }
+
     pub fn apply(&mut self, d: Self) {
+        if !d.tiers.is_empty() {
+            self.effective.take();
+            self.tiers.extend(d.tiers);
+        }
         self.lease = d.lease.or(self.lease);
         self.decisions.extend(d.decisions);
         self.batches.extend(d.batches);
@@ -151,7 +186,7 @@ pub enum Command {
     Assign(u64, Candidate),
     Execute(Task),
     Confirm(Ack),
-    Trigger(u64, u64),
+    Trigger(u64, u64, Price),
 }
 
 fn scope(isolated: &BTreeSet<u32>, id: u32) -> u32 {
@@ -219,9 +254,9 @@ impl Account {
                 v.pending = true;
                 if v.scope == 0 {
                     v.cash += o.frozen;
-                }
-                if !o.reduce_only {
-                    v.order_risk += o.frozen;
+                    if !o.reduce_only {
+                        v.order_risk += o.frozen;
+                    }
                 }
             }
         }
@@ -305,20 +340,25 @@ impl Draft<'_> {
         order_id: u64,
         command: MatchCommand,
     ) -> Result<Pending> {
-        let client_id = INTERNAL | self.next_id()?;
-        let hash = Sha256::digest(rmp_serde::to_vec(&command)?).into();
-        self.changes.values.receipts.insert(
-            (user_id, client_id),
-            Receipt::queued(hash, Some(order_id), self.index),
-        );
-        Ok(Pending {
-            client_id,
+        let pending = Pending {
+            client_id: INTERNAL | self.next_id()?,
             command,
             terms: None,
-        })
+        };
+        self.record_internal(user_id, order_id, &pending)?;
+        Ok(pending)
     }
 
-    fn ioc(&mut self, user_id: u64, a: &mut Account, close: &Close) -> Result<u64> {
+    fn record_internal(&mut self, user_id: u64, order_id: u64, pending: &Pending) -> Result<()> {
+        let hash = Sha256::digest(rmp_serde::to_vec(&pending.command)?).into();
+        self.changes.values.receipts.insert(
+            (user_id, pending.client_id),
+            Receipt::queued(hash, Some(order_id), self.index),
+        );
+        Ok(())
+    }
+
+    fn ioc(&mut self, user_id: u64, a: &mut Account, close: &Close) -> Result<Option<u64>> {
         let id = close.contract_id;
         let p = a.positions.get(&id).context("missing position")?;
         let qty = close.lots.unsigned_abs();
@@ -344,15 +384,25 @@ impl Draft<'_> {
             kind: Kind::Limit(TimeInForce::Ioc),
             reduce_only: true,
         };
-        self.changes.values.prices.insert(id, terms.price);
-        let mut order = self.build_order(user_id, order_id, None, action, terms)?;
+        let client_id = INTERNAL | self.next_id()?;
+        let mut order = self.build_order(user_id, order_id, client_id, action, terms)?;
         if user_id < SYSTEM && !a.locked(id) {
-            let hold = order.reserve(a, limit, qty)?;
+            let leverage = a.leverage(id, self.table());
+            let hold = order.reserve(a, limit, qty, leverage)?;
             a.set_hold(&mut order, hold)?;
-            a.validate(&order)?;
+            if a.validate(&order, leverage).is_err() {
+                a.set_hold(&mut order, 0)?;
+                return Ok(None);
+            }
         }
+        self.changes.values.prices.insert(id, order.terms.price);
+        self.record_internal(
+            user_id,
+            order_id,
+            order.pending.as_ref().context("missing IOC")?,
+        )?;
         a.orders.insert(order_id, order);
-        Ok(order_id)
+        Ok(Some(order_id))
     }
 
     pub(super) fn risk_notice(
@@ -412,10 +462,11 @@ impl Draft<'_> {
             "stale parameters or account"
         );
         for (&id, mark) in &mut p.marks {
+            self.current_tiers(id)?;
             self.verify_mark(id, mark)?;
         }
         let current = v
-            .solve(&rule.rules, rule.version, &p.marks)?
+            .solve(self.table().unwrap(), rule.version, &p.marks)?
             .context("no longer actionable")?;
         ensure!(current == p, "stale price, step or decision");
         self.changes.values.risk.decisions.insert(user_id, current);
@@ -450,7 +501,9 @@ impl Draft<'_> {
                 "release"
             }
             Decision::Reduce(c) => {
-                let id = self.ioc(user_id, &mut a, &c)?;
+                let id = self
+                    .ioc(user_id, &mut a, &c)?
+                    .context("unsafe liquidation")?;
                 let round = a.locks.get_mut(&p.scope).unwrap();
                 round.ioc = Some(id);
                 round.step += 1;
@@ -586,7 +639,9 @@ impl Draft<'_> {
                 lots: p.lots,
                 price,
             };
-            let order = self.ioc(b.system, &mut a, &c)?;
+            let order = self
+                .ioc(b.system, &mut a, &c)?
+                .context("unsafe liquidation")?;
             b.phase = Phase::Book { order, per_lot };
             "system_ioc"
         };
@@ -715,6 +770,8 @@ impl Draft<'_> {
         let progress = self.progress(t.contract_id);
         if t.funded_at_ns == progress.last.map(|s| s.cut.time_ns)
             && !self.due(t.contract_id)
+            && (a.opened.get(&t.contract_id).copied().unwrap_or(a.version)..=a.version)
+                .contains(&t.version)
             && let Some(p) = a.positions.get(&t.contract_id)
             && !a.locked(t.contract_id)
             && p.lots.signum() == -t.lots.signum()
@@ -848,7 +905,7 @@ impl Draft<'_> {
             Command::Assign(id, c) => self.assign(id, c)?,
             Command::Execute(task) => return self.execute(task),
             Command::Confirm(ack) => self.confirm(ack)?,
-            Command::Trigger(user_id, key) => {
+            Command::Trigger(user_id, key, sample) => {
                 let mut a = self.user(user_id);
                 let condition = a
                     .risk
@@ -857,20 +914,48 @@ impl Draft<'_> {
                     .context("missing condition")?;
                 let id = condition.contract_id;
                 ensure!(!a.locked(id), "frozen");
-                let value = self.market_terms(id)?.price.mark_price.unwrap();
-                ensure!(condition.triggered(value), "not triggered");
+                let current = self.market_terms(id)?.price;
+                ensure!(
+                    sample.contract_id == id
+                        && sample.epoch == current.epoch
+                        && sample.seq <= current.seq
+                        && sample
+                            .risk_mark(self.now, std::time::Duration::from_nanos(self.ttl))
+                            .is_some_and(|value| condition.triggered(value)),
+                    "not triggered"
+                );
                 let qty = condition.qty.min(a.reducible(id));
-                if qty > 0 {
+                let mut receipt = self
+                    .receipt((user_id, key))
+                    .context("missing condition receipt")?;
+                let event = if qty > 0 {
                     let lots = a.positions[&id].lots.signum() * qty as i64;
                     let close = Close {
                         contract_id: id,
                         lots,
                         price: condition.limit,
                     };
-                    let order = self.ioc(user_id, &mut a, &close)?;
-                    a.orders.get_mut(&order).unwrap().client_id = Some(key);
-                }
-                self.risk_notice(user_id, a, "condition", id).client_id = Some(key);
+                    receipt.order_id = self.ioc(user_id, &mut a, &close)?;
+                    if let Some(order) = receipt.order_id {
+                        a.orders.get_mut(&order).unwrap().client_id = Some(key);
+                        receipt.stop_end = Some(StopEnd::Triggered { qty });
+                        "condition"
+                    } else {
+                        receipt.stop_end = Some(StopEnd::Unprotected);
+                        "condition_unprotected"
+                    }
+                } else {
+                    receipt.stop_end = Some(StopEnd::NoReducible);
+                    "condition_unavailable"
+                };
+                let order_id = receipt.order_id;
+                self.changes.values.prices.insert(id, current);
+                self.changes.values.receipts.insert((user_id, key), receipt);
+                let notice = self.risk_notice(user_id, a, event, id);
+                notice.client_id = Some(key);
+                notice.time_ns = Some(sample.timestamp_ns);
+                notice.order_id = order_id;
+                notice.qty = Some(if order_id.is_some() { qty } else { 0 });
             }
         }
         Ok(Output::Done)

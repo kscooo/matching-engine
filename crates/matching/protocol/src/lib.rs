@@ -189,7 +189,7 @@ impl Wire<Option<proto::FundingSchedule>> for Option<FundingSchedule> {
     }
 }
 
-same!(i32, u32, u64, i64, Option<u32>, Option<i64>, Option<u64>, BTreeMap<u64, u32>);
+same!(bool, i32, u32, u64, i64, Option<u32>, Option<i64>, Option<u64>, BTreeMap<u64, u32>);
 
 enums! {
     Side { Bid, Ask }
@@ -201,7 +201,7 @@ enums! {
         InvalidPrice, InvalidQty, DuplicateOrderId, OrderNotFound, Unauthorized,
         PostOnlyWouldCross, FokInsufficientLiquidity, NoCounterpartyLiquidity, InvalidSlippage,
         NotionalTooSmall, StaleOrder, MakerLimitExceeded, OpenOrderLimitExceeded, ContractDelisted,
-        ContractNotOpen,
+        ContractNotOpen, StaleRisk,
     }
 }
 
@@ -216,11 +216,13 @@ structs! {
         max_slippage_bps, max_fok_makers, max_open_orders_per_user, max_open_orders_by_user,
         open_at_ns, close_at_ns, funding,
     }
+    RiskTier: RiskTier { cap, bps, max_leverage }
     FundingSchedule: FundingSchedule { first_ns, interval_secs, interest_ppm, cap_ppm }
 }
 
 oneofs! {
     EventKind: event::Kind {
+        RiskTiers { revision, tiers }
         Funding { interval_secs, interest_ppm, cap_ppm, next_interval_secs }
         OrderAccepted { order_id, user_id, side, price, resting_qty }
         OrderRejected { order_id, user_id, reason }
@@ -232,10 +234,10 @@ oneofs! {
         OrderAmended { order_id, user_id, price, qty, remaining }
     }
     MatchCommand: order_request::Command {
-        PlaceLimit { order_id, user_id, side, price, qty, tif, timestamp_ns }
-        PlaceMarket { order_id, user_id, side, qty, slippage_bps, price_limit, timestamp_ns }
+        PlaceLimit { order_id, user_id, side, price, qty, tif, timestamp_ns, reduce_only }
+        PlaceMarket { order_id, user_id, side, qty, slippage_bps, price_limit, timestamp_ns, reduce_only }
         CancelOrder { order_id, user_id }
-        AmendOrder { order_id, user_id, price, qty }
+        AmendOrder { order_id, user_id, price, qty, reduce_only }
     }
     UpdateKind: update::Kind {
         Trade { taker_side, price, qty }

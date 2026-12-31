@@ -11,6 +11,7 @@ service OrderEntry {
 message OrderRequest {
   uint64 request_id = 1;
   uint32 contract_id = 2;
+  uint64 risk_revision = 7;
   oneof command {
     PlaceLimit place_limit = 3;
     PlaceMarket place_market = 4;
@@ -27,6 +28,7 @@ message PlaceLimit {
   uint64 qty = 5;
   TimeInForce tif = 6;
   uint64 timestamp_ns = 7;
+  bool reduce_only = 8;
 }
 
 message PlaceMarket {
@@ -37,6 +39,7 @@ message PlaceMarket {
   uint32 slippage_bps = 5;
   optional sint64 price_limit = 6;
   uint64 timestamp_ns = 7;
+  bool reduce_only = 8;
 }
 
 message CancelOrder {
@@ -49,6 +52,7 @@ message AmendOrder {
   uint64 user_id = 2;
   sint64 price = 3;
   uint64 qty = 4;
+  bool reduce_only = 5;
 }
 
 message OrderReply {
