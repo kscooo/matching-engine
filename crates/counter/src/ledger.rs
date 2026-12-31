@@ -189,6 +189,7 @@ pub struct Fill {
 pub struct Order {
     pub forced: bool,
     pub order_id: u64,
+    pub client_id: Option<u64>,
     pub contract_id: u32,
     pub side: Side,
     pub price: i64,
@@ -201,6 +202,7 @@ pub struct Order {
     pub pending: Option<Pending>,
     pub retiring: Option<Pending>,
     pub fills: Vec<Fill>,
+    pub updated_ns: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,6 +248,8 @@ pub struct Notice {
     pub frozen: i64,
     pub fees: i64,
     pub order_id: Option<u64>,
+    pub client_id: Option<u64>,
+    pub updated_ns: u64,
     pub contract_id: Option<u32>,
     pub position: Option<Position>,
     pub event_seq: Option<u64>,
@@ -752,6 +756,7 @@ impl Draft<'_> {
         Ok(Order {
             forced: client_id.is_none(),
             order_id,
+            client_id,
             contract_id,
             side,
             price,
@@ -764,6 +769,7 @@ impl Draft<'_> {
             pending: Some(pending),
             retiring: None,
             fills: vec![],
+            updated_ns: self.now,
         })
     }
 
@@ -796,6 +802,8 @@ impl Draft<'_> {
             frozen: account.frozen,
             fees: account.fees,
             order_id: order.map(|o| o.order_id),
+            client_id: order.and_then(|o| o.client_id),
+            updated_ns: order.map_or(self.now, |o| o.updated_ns),
             contract_id,
             position: contract_id.and_then(|id| account.positions.get(&id).cloned()),
             event_seq: event.filter(|_| fill.is_none()).map(|e| e.seq),
@@ -1206,6 +1214,7 @@ impl Draft<'_> {
             }
         };
         account.set_hold(&mut order, hold)?;
+        order.updated_ns = event.map_or(self.now, |e| e.timestamp_ns);
         if let Some(reason) = end.clone() {
             self.terminal(user, &mut order, event.map(|e| e.seq), reason);
         } else {

@@ -867,9 +867,10 @@ impl Draft<'_> {
                         lots,
                         price: condition.limit,
                     };
-                    self.ioc(user_id, &mut a, &close)?;
+                    let order = self.ioc(user_id, &mut a, &close)?;
+                    a.orders.get_mut(&order).unwrap().client_id = Some(key);
                 }
-                self.risk_notice(user_id, a, "condition", id);
+                self.risk_notice(user_id, a, "condition", id).client_id = Some(key);
             }
         }
         Ok(Output::Done)

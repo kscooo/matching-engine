@@ -93,7 +93,11 @@ impl Draft<'_> {
                     self.changes.values.receipts.insert(key, r);
                     let mut o = a.orders.remove(&order_id).unwrap();
                     a.set_hold(&mut o, 0)?;
-                    self.terminal(user, &mut o, None, End::NotSent(FROZEN_BEFORE_SEND));
+                    o.updated_ns = self.now;
+                    let end = End::NotSent(FROZEN_BEFORE_SEND);
+                    self.terminal(user, &mut o, None, end.clone());
+                    self.publish(user, a.clone(), Some(&o), None, Some(end));
+                    a.version += 1;
                 }
                 continue;
             }

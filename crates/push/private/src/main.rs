@@ -262,7 +262,9 @@ async fn account(
             fields.retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "contract_id"
+                    "client_id"
+                        | "updated_ns"
+                        | "contract_id"
                         | "side"
                         | "kind"
                         | "price"
